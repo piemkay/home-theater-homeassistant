@@ -15,7 +15,9 @@ from typing import Any
 
 import pytest
 
-from custom_components.kino.core.model import DeviceSpec, Power
+from custom_components.kino.core.machine import ActivityEngine
+from custom_components.kino.core.model import ActivityState, DeviceSpec, Power
+from custom_components.kino.core.schema import validate
 from custom_components.kino.devices import build_driver
 from custom_components.kino.devices.barco import (
     PHASE_COOLING,
@@ -117,6 +119,90 @@ LIVE_SOURCES = [
 @pytest.fixture
 def bridge() -> FakeBridge:
     return FakeBridge()
+
+
+APPLE_TV_SPEC = DeviceSpec(
+    key="appletv",
+    driver="generic",
+    name="appletv",
+    entities={"media_player": "media_player.appletv", "power": "remote.appletv"},
+)
+
+
+@pytest.mark.parametrize(
+    ("player", "remote", "expected"),
+    [
+        ("unknown", "off", Power.OFF),
+        ("unknown", "on", Power.ON),
+        ("unknown", "unknown", Power.UNKNOWN),
+        ("unknown", "unavailable", Power.UNKNOWN),
+        ("unknown", None, Power.UNKNOWN),
+        ("playing", "off", Power.ON),
+        ("off", "on", Power.OFF),
+        ("standby", "on", Power.OFF),
+        ("unavailable", "off", Power.UNAVAILABLE),
+    ],
+)
+async def test_generic_power_fallback(bridge, player, remote, expected):
+    """Use a separate power reading only when the player reports unknown."""
+    bridge.set("media_player.appletv", player)
+    if remote is not None:
+        bridge.set("remote.appletv", remote)
+    observation = await build_driver(bridge, APPLE_TV_SPEC).observe()
+    assert observation.power is expected
+
+
+async def test_unknown_player_without_a_power_entity(bridge):
+    spec = DeviceSpec(
+        key="shield",
+        driver="generic",
+        name="Shield",
+        entities={"media_player": "media_player.shield"},
+    )
+    bridge.set("media_player.shield", "unknown")
+    assert (await build_driver(bridge, spec).observe()).power is Power.UNKNOWN
+
+
+async def test_sleeping_apple_tv_does_not_block_library(
+    bridge, config_doc, drivers, clock
+):
+    """A sleeping Apple TV must not delay Bibliothek or fail room shutdown."""
+    config_doc["devices"]["appletv"] = {
+        "driver": APPLE_TV_SPEC.driver,
+        "name": APPLE_TV_SPEC.name,
+        "entities": dict(APPLE_TV_SPEC.entities),
+    }
+    config_doc["activities"]["appletv"] = {
+        "name": "Apple TV",
+        "control_class": "handoff",
+        "devices": {
+            k: {"power": True} for k in ("barco", "trinnov", "madvr", "appletv")
+        },
+    }
+    config = validate(config_doc)
+    bridge.set("remote.appletv", "off")
+    bridge.set("media_player.appletv", "unknown")
+    drivers["appletv"] = build_driver(bridge, config.devices["appletv"])
+    engine = ActivityEngine(
+        config=config,
+        drivers=drivers,
+        poll_interval=1.0,
+        time_fn=clock.time,
+        sleep_fn=clock.sleep,
+    )
+
+    async def activate(activity):
+        await engine.activate(activity)
+        await engine.wait_for_transition()
+
+    await clock.run(engine.reconcile())
+    await clock.run(activate("film"))
+    await clock.run(engine.reconcile())
+    assert engine.snapshot().state is ActivityState.ON, engine.snapshot().status_text()
+    assert engine.snapshot().activity == "film"
+    await clock.run(activate("aus"))
+    assert engine.snapshot().state is ActivityState.OFF, engine.snapshot().status_text()
+    assert bridge.calls == []
 
 
 class TestBarcoPhase:

@@ -38,6 +38,14 @@ class GenericDriver(EntityBackedDriver):
             return DeviceObservation(
                 device=self.spec.key, power=Power.UNAVAILABLE, available=False
             )
+        if media.is_unknown:
+            # After a restart a sleeping Apple TV can report unknown while
+            # its remote still reports off. An unreachable fallback cannot
+            # confirm a shutdown either.
+            power = self._power_from_entity()
+            if power is Power.UNAVAILABLE:
+                power = Power.UNKNOWN
+            return DeviceObservation(device=self.spec.key, power=power)
         settings: dict[str, Any] = {}
         app = media.attributes.get("app_id") or media.attributes.get("app_name")
         if app:
