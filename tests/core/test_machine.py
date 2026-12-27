@@ -13,6 +13,7 @@ from custom_components.kino.core.model import (
     DriftClass,
     Power,
 )
+from custom_components.kino.core.schema import validate
 
 
 def _engine(config, drivers, clock):
@@ -365,3 +366,115 @@ class TestDrift:
         await clock.run(engine.reconcile())
 
         assert engine.snapshot().drift == ()
+
+
+class TestSoundProfiles:
+    def _config_with_profiles(self, config_doc):
+        config_doc["sound_profiles"] = {
+            "kino_front": {
+                "name": "Kino Front",
+                "preset": "Front Bass Boost",
+                "upmixer": "auto",
+                "volume": -30,
+            },
+            "baby": {
+                "name": "Baby Safe",
+                "preset": "Front Baby Safe",
+                "upmixer": "native",
+                "volume": -50,
+                "max_db": -38,
+                "sticky": True,
+            },
+        }
+        config_doc["activities"]["film"]["sound_profile"] = "kino_front"
+        return validate(config_doc)
+
+    async def test_live_select_applies_settings_without_drift(
+        self, config_doc, drivers, clock
+    ):
+        config = self._config_with_profiles(config_doc)
+        engine = _engine(config, drivers, clock)
+        await _activate(engine, clock, "film")
+
+        await clock.run(engine.select_sound_profile("baby"))
+
+        assert engine.active_sound_profile == "baby"
+        assert engine.effective_max_db == -38.0
+        assert drivers["trinnov"].applied[-1] == {
+            "preset": "Front Baby Safe",
+            "upmixer": "native",
+            "volume": -50.0,
+        }
+        clock.now += 30.0
+        await clock.run(engine.reconcile())
+        assert engine.snapshot().drift == ()
+
+    async def test_sticky_profile_armed_while_off_overrides_activity_start(
+        self, config_doc, drivers, clock
+    ):
+        config = self._config_with_profiles(config_doc)
+        engine = _engine(config, drivers, clock)
+
+        # Arm Baby Safe before starting the theater.
+        await clock.run(engine.select_sound_profile("baby"))
+        assert engine.active_sound_profile == "baby"
+        assert drivers["trinnov"].applied == []
+
+        # Starting Film must apply Baby Safe (-50 dB) instead of Film's -30 dB.
+        await _activate(engine, clock, "film")
+        assert engine.active_sound_profile == "baby"
+        assert drivers["trinnov"].settings["volume"] == -50.0
+        assert drivers["trinnov"].settings["preset"] == "Front Baby Safe"
+
+        # Turning off preserves the sticky Baby Safe profile for next time.
+        await _activate(engine, clock, "aus")
+        assert engine.active_sound_profile == "baby"
+
+    async def test_volume_cap_clamps_external_bump_on_reconcile(
+        self, config_doc, drivers, clock
+    ):
+        config = self._config_with_profiles(config_doc)
+        engine = _engine(config, drivers, clock)
+        await _activate(engine, clock, "film")
+        await clock.run(engine.select_sound_profile("baby"))
+
+        # Someone bumps the Trinnov remote above the -38 dB Baby Safe cap.
+        drivers["trinnov"].settings["volume"] = -28.0
+        await clock.run(engine.reconcile())
+
+        assert drivers["trinnov"].settings["volume"] == -38.0
+
+    async def test_manual_preset_change_reconciles_after_settle_window(
+        self, config_doc, drivers, clock
+    ):
+        config = self._config_with_profiles(config_doc)
+        engine = _engine(config, drivers, clock)
+        await _activate(engine, clock, "film")
+        await clock.run(engine.select_sound_profile("baby"))
+
+        # Manual change to an unlisted preset after settle window -> Manuell.
+        drivers["trinnov"].settings["preset"] = "MLP Flat"
+        clock.now += 20.0
+        await clock.run(engine.reconcile())
+
+        assert engine.active_sound_profile is None
+        assert engine.effective_max_db == config.volume_max_db
+
+    async def test_failed_apply_does_not_claim_profile_active(
+        self, config_doc, drivers, clock
+    ):
+        config = self._config_with_profiles(config_doc)
+        engine = _engine(config, drivers, clock)
+        await _activate(engine, clock, "film")
+        assert engine.active_sound_profile == "kino_front"
+
+        async def _boom(_settings):
+            raise RuntimeError("Trinnov unreachable")
+
+        drivers["trinnov"].apply = _boom
+
+        with pytest.raises(RuntimeError, match="Trinnov unreachable"):
+            await clock.run(engine.select_sound_profile("baby"))
+
+        assert engine.active_sound_profile == "kino_front"
+        assert engine.effective_max_db == config.volume_max_db

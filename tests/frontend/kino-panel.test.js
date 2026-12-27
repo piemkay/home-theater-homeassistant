@@ -785,3 +785,46 @@ describe("the light row editor", () => {
   });
 });
 
+describe("the sound profiles editor", () => {
+  test("round-trips sound profiles and drops empty fields", () => {
+    const doc = { activities: { film: { name: "Film", devices: {} } } };
+    panelHelpers.setSoundProfiles(doc, [
+      {
+        key: "baby",
+        name: "Baby Safe",
+        icon: "mdi:baby-carriage",
+        preset: "Front Baby Safe",
+        upmixer: "native",
+        volume: "-50",
+        max_db: "-38",
+        sticky: true,
+      },
+    ]);
+    assert.deepEqual(doc.sound_profiles, {
+      baby: {
+        name: "Baby Safe",
+        icon: "mdi:baby-carriage",
+        preset: "Front Baby Safe",
+        upmixer: "native",
+        volume: -50,
+        max_db: -38,
+        sticky: true,
+      },
+    });
+    const list = panelHelpers.soundProfiles(doc);
+    assert.equal(list.length, 1);
+    assert.equal(list[0].sticky, true);
+    assert.equal(list[0].max_db, -38);
+  });
+
+  test("renaming a sound profile key updates activity references", () => {
+    const doc = {
+      sound_profiles: { baby: { name: "Baby", volume: -50 } },
+      activities: { film: { name: "Film", sound_profile: "baby", devices: {} } },
+    };
+    panelHelpers.renameSoundProfileKey(doc, "baby", "baby_safe");
+    assert.deepEqual(Object.keys(doc.sound_profiles), ["baby_safe"]);
+    assert.equal(doc.activities.film.sound_profile, "baby_safe");
+  });
+});
+

@@ -20,10 +20,10 @@ from .model import (
 )
 
 #: Settings the person is *expected* to change while an activity runs. The
-#: card's own volume buttons write these, so reporting them as drift would
-#: mean warning somebody in red about the thing they just did (FR-65). The
-#: activity's value is a starting point, not a set point.
-USER_OWNED_SETTINGS = frozenset({"volume", "mute"})
+#: card's own volume and sound-profile controls write these, so reporting them
+#: as drift would warn somebody in red about the thing they just tapped
+#: (FR-65). An activity's value is a starting point, not a set point.
+USER_OWNED_SETTINGS = frozenset({"volume", "mute", "preset", "upmixer"})
 
 
 @dataclass(frozen=True)

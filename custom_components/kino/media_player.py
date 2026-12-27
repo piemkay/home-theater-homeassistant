@@ -549,7 +549,8 @@ class KinoMediaPlayer(KinoEntity, MediaPlayerEntity):
         if db is None:
             return None
         config = self.coordinator.config
-        span = config.volume_max_db - config.volume_min_db
+        max_db = self.coordinator.effective_max_db
+        span = max_db - config.volume_min_db
         if span <= 0:
             return None
         return min(1.0, max(0.0, (db - config.volume_min_db) / span))
@@ -567,8 +568,11 @@ class KinoMediaPlayer(KinoEntity, MediaPlayerEntity):
         if driver is None:
             raise HomeAssistantError("Kein Lautstärke-Gerät konfiguriert")
         config = self.coordinator.config
-        span = config.volume_max_db - config.volume_min_db
-        await driver.set_volume(config.volume_min_db + volume * span)
+        max_db = self.coordinator.effective_max_db
+        span = max_db - config.volume_min_db
+        await driver.set_volume(
+            min(max_db, max(config.volume_min_db, config.volume_min_db + volume * span))
+        )
         self._write_volume_state()
 
     async def async_volume_up(self) -> None:
@@ -586,7 +590,8 @@ class KinoMediaPlayer(KinoEntity, MediaPlayerEntity):
         if current is None:
             raise HomeAssistantError("Aktuelle Lautstärke ist unbekannt")
         target = current + direction * config.volume_step_db
-        target = min(max(target, config.volume_min_db), config.volume_max_db)
+        max_db = self.coordinator.effective_max_db
+        target = min(max(target, config.volume_min_db), max_db)
         await driver.set_volume(target)
         self._write_volume_state()
 

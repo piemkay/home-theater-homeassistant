@@ -52,6 +52,21 @@ refresh_library:
     Startet einen Neuabgleich der Jellyfin-Bibliothek. Hilft, wenn die
     NAS-Platten geschlafen haben und der erste Zugriff fehlgeschlagen ist.
 
+set_sound_profile:
+  name: Klangprofil wählen
+  description: >-
+    Aktiviert ein konfiguriertes Klangprofil (Preset, Raumklang, Ziel-Lautstärke
+    und optionale Lautstärkebegrenzung). Ist das Kino aus, wird das Profil
+    vorgemerkt und beim nächsten Start angewendet.
+  fields:
+    profile:
+      name: Klangprofil
+      description: Schlüssel des Klangprofils, z. B. kino_front, musik, baby.
+      required: true
+      example: baby
+      selector:
+        text:
+
 demo_capture:
   name: Demo-Clip aufnehmen
   description: >-

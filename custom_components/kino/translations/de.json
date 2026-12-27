@@ -29,6 +29,9 @@
       "activity": {
         "name": "Aktivität"
       },
+      "sound_profile": {
+        "name": "Klangprofil"
+      },
       "audio_track": {
         "name": "Tonspur"
       },

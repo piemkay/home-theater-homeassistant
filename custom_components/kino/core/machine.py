@@ -41,6 +41,13 @@ _LOGGER = logging.getLogger(__name__)
 
 TRANSITION_LOG_SIZE = 25
 
+#: Seconds after selecting a sound profile before observed processor preset
+#: may override it — the Trinnov takes a moment to report the new preset.
+SOUND_PROFILE_SETTLE_SECONDS = 12.0
+
+#: dB tolerance when checking whether the processor exceeded a profile cap.
+VOLUME_CAP_EPSILON = 0.05
+
 
 @dataclass
 class EngineSnapshot:
@@ -53,6 +60,7 @@ class EngineSnapshot:
     drift: Sequence[DriftFinding] = field(default_factory=tuple)
     device_health: Mapping[str, DeviceHealth] = field(default_factory=dict)
     last_error: str | None = None
+    active_sound_profile: str | None = None
 
     @property
     def is_transitioning(self) -> bool:
@@ -114,6 +122,9 @@ class ActivityEngine:
         self._drift_findings: tuple[DriftFinding, ...] = ()
         self._device_health: dict[str, DeviceHealth] = {}
         self._last_error: str | None = None
+        self._active_sound_profile: str | None = None
+        self._sound_profile_set_at: float = -SOUND_PROFILE_SETTLE_SECONDS
+        self._sound_profile_lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self._log: deque[dict[str, Any]] = deque(maxlen=TRANSITION_LOG_SIZE)
         self._listeners: list[Callable[[EngineSnapshot], Any]] = []
@@ -130,7 +141,181 @@ class ActivityEngine:
             drift=self._drift_findings,
             device_health=dict(self._device_health),
             last_error=self._last_error,
+            active_sound_profile=self._active_sound_profile,
         )
+
+    @property
+    def active_sound_profile(self) -> str | None:
+        return self._active_sound_profile
+
+    @property
+    def effective_max_db(self) -> float:
+        return self.config.effective_max_db(self._active_sound_profile)
+
+    def restore_sound_profile(self, profile_key: str | None) -> None:
+        """Restore a persisted sound profile if it still exists in config."""
+        if profile_key and profile_key in self.config.sound_profiles:
+            self._active_sound_profile = profile_key
+            self._sound_profile_set_at = self._time()
+
+    async def select_sound_profile(self, profile_key: str) -> None:
+        """Activate a named sound profile (preset, upmixer, volume, cap).
+
+        Applies hardware settings *before* committing the active state when
+        the processor is ready, so a failed command never leaves a safety
+        profile (e.g. Baby Safe) appearing active when it was not applied.
+        If the processor is currently off, the profile is armed and will be
+        applied automatically when the next activity starts.
+        """
+        profile = self.config.sound_profiles.get(profile_key)
+        if profile is None:
+            raise KeyError(
+                f"Unbekanntes Klangprofil '{profile_key}' "
+                f"(bekannt: {', '.join(sorted(self.config.sound_profiles))})"
+            )
+
+        async with self._sound_profile_lock:
+            await self._apply_sound_profile_live(profile_key)
+            self._active_sound_profile = profile_key
+            self._sound_profile_set_at = self._time()
+            self._notify()
+
+    async def _apply_sound_profile_live(self, profile_key: str) -> None:
+        """Push the profile to the volume device when it is already ready."""
+        vol_key = self.config.volume_device
+        driver = self.drivers.get(vol_key) if vol_key else None
+        if driver is None:
+            return
+        obs = await driver.observe()
+        if not driver.is_ready(obs):
+            return
+        settings = self._sound_profile_settings(profile_key, obs)
+        if settings:
+            await driver.apply(settings)
+
+    def _sound_profile_settings(
+        self, profile_key: str, obs: DeviceObservation
+    ) -> dict[str, Any]:
+        profile = self.config.sound_profiles[profile_key]
+        settings: dict[str, Any] = {}
+        if profile.preset is not None:
+            settings["preset"] = profile.preset
+        if profile.upmixer is not None:
+            settings["upmixer"] = profile.upmixer
+        max_db = self.config.effective_max_db(profile_key)
+        if profile.volume is not None:
+            settings["volume"] = min(
+                max(profile.volume, self.config.volume_min_db), max_db
+            )
+        elif profile.max_db is not None and "volume" in obs.settings:
+            try:
+                if float(obs.settings["volume"]) > max_db + VOLUME_CAP_EPSILON:
+                    settings["volume"] = max_db
+            except (TypeError, ValueError):
+                pass
+        return settings
+
+    async def enforce_volume_cap(
+        self, observations: Mapping[str, DeviceObservation] | None = None
+    ) -> bool:
+        """Clamp hardware volume back down if an active profile caps max_db.
+
+        Returns True when a clamp command was issued.
+        """
+        profile_key = self._active_sound_profile
+        if not profile_key or not self.config.volume_device:
+            return False
+        profile = self.config.sound_profiles.get(profile_key)
+        if profile is None or profile.max_db is None:
+            return False
+        driver = self.drivers.get(self.config.volume_device)
+        if driver is None:
+            return False
+        obs = (
+            observations.get(self.config.volume_device)
+            if observations is not None
+            else await driver.observe()
+        )
+        if obs is None or not driver.is_ready(obs):
+            return False
+        current = obs.settings.get("volume")
+        if current is None:
+            return False
+        try:
+            current_db = float(current)
+        except (TypeError, ValueError):
+            return False
+        if current_db > profile.max_db + VOLUME_CAP_EPSILON:
+            _LOGGER.info(
+                "Lautstärke %.1f dB überschreitet Klangprofil „%s“ (max %.1f dB) "
+                "— wird begrenzt",
+                current_db,
+                profile.name,
+                profile.max_db,
+            )
+            await driver.apply({"volume": profile.max_db})
+            return True
+        return False
+
+    def _reconcile_sound_profile(
+        self, observations: Mapping[str, DeviceObservation], now: float
+    ) -> None:
+        """Follow manual processor preset changes, after a settle window."""
+        if not self.config.sound_profiles or not self.config.volume_device:
+            return
+        obs = observations.get(self.config.volume_device)
+        if obs is None or obs.power is not Power.ON:
+            return
+        preset = obs.settings.get("preset")
+        if not preset:
+            return
+        if now - self._sound_profile_set_at < SOUND_PROFILE_SETTLE_SECONDS:
+            return
+        current = (
+            self.config.sound_profiles.get(self._active_sound_profile)
+            if self._active_sound_profile
+            else None
+        )
+        if current is not None and (current.preset is None or current.preset == preset):
+            return
+        matches = [
+            key
+            for key, profile in self.config.sound_profiles.items()
+            if profile.preset == preset
+        ]
+        self._active_sound_profile = matches[0] if len(matches) == 1 else None
+
+    def _resolve_profile_for_activity(
+        self, activity: ActivityDef, *, commit: bool
+    ) -> str | None:
+        """Choose which sound profile applies to ``activity``."""
+        if activity.key == self.config.off_activity:
+            if commit and self._active_sound_profile:
+                current = self.config.sound_profiles.get(self._active_sound_profile)
+                if current is None or not current.sticky:
+                    self._active_sound_profile = None
+            return None
+
+        current = (
+            self.config.sound_profiles.get(self._active_sound_profile)
+            if self._active_sound_profile
+            else None
+        )
+        if current is not None and current.sticky:
+            if commit:
+                self._sound_profile_set_at = self._time()
+            return current.key
+        if (
+            activity.sound_profile
+            and activity.sound_profile in self.config.sound_profiles
+        ):
+            if commit:
+                self._active_sound_profile = activity.sound_profile
+                self._sound_profile_set_at = self._time()
+            return activity.sound_profile
+        if current is not None and commit:
+            self._sound_profile_set_at = self._time()
+        return current.key if current is not None else None
 
     @property
     def transition_log(self) -> list[dict[str, Any]]:
@@ -228,11 +413,16 @@ class ActivityEngine:
                 for key, obs in observations.items()
             }
 
+        now = self._time()
+        if not transitioning:
+            self._reconcile_sound_profile(observations, now)
+            await self.enforce_volume_cap(observations)
+
         findings = self._drift.evaluate(
             activity=self.config.activities[self._activity],
             devices=self.config.devices,
             observations=observations,
-            now=self._time(),
+            now=now,
             transitioning=transitioning,
         )
         self._drift_findings = tuple(findings)
@@ -249,11 +439,13 @@ class ActivityEngine:
     async def dry_run(self, activity_key: str) -> TransitionPlan:
         """Compute a plan without executing it (FR-121)."""
         target = self._activity_or_raise(activity_key)
+        profile_key = self._resolve_profile_for_activity(target, commit=False)
+        effective_target = self.config.apply_sound_profile(target, profile_key)
         observations = await self.observe_all()
         return plan_transition(
             devices=self.config.devices,
             observations=observations,
-            target=target,
+            target=effective_target,
             current_activity=self._activity,
         )
 
@@ -340,15 +532,18 @@ class ActivityEngine:
             self._notify()
 
             observations = await self.observe_all()
+            profile_key = self._resolve_profile_for_activity(target, commit=False)
+            effective_target = self.config.apply_sound_profile(target, profile_key)
             plan = plan_transition(
                 devices=self.config.devices,
                 observations=observations,
-                target=target,
+                target=effective_target,
                 current_activity=previous,
             )
 
             if plan.is_empty:
                 _LOGGER.debug("'%s' ist bereits im Zielzustand", activity_key)
+                self._resolve_profile_for_activity(target, commit=True)
                 self._finish(activity_key)
                 return
 
@@ -375,6 +570,7 @@ class ActivityEngine:
 
             self._log.append(result.as_dict())
             if result.succeeded:
+                self._resolve_profile_for_activity(target, commit=True)
                 self._finish(activity_key, result=result)
             else:
                 self._fail(result.error or "Unbekannter Fehler", activity=activity_key)

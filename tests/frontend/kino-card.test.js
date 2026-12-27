@@ -3412,3 +3412,168 @@ describe("brightnessPercent", () => {
     assert.equal(helpers.brightnessPercent({ attributes: { brightness: "x" } }), null);
   });
 });
+
+describe("sound profiles on the card", () => {
+  const PROFILES = [
+    {
+      key: "kino_front",
+      name: "Kino Front",
+      icon: "mdi:sofa-single",
+      preset: "Front Bass Boost",
+      upmixer: "auto",
+      volume: -30,
+      maxDb: null,
+      sticky: false,
+    },
+    {
+      key: "baby",
+      name: "Baby Safe",
+      icon: "mdi:baby-carriage",
+      preset: "Front Baby Safe",
+      upmixer: "native",
+      volume: -50,
+      maxDb: -38,
+      sticky: true,
+    },
+  ];
+
+  test("soundProfileSub prioritises ceiling and formats German decimals", () => {
+    assert.equal(helpers.soundProfileSub(PROFILES[0]), "−30 dB");
+    assert.equal(helpers.soundProfileSub(PROFILES[1]), "Max. −38 dB");
+    assert.equal(
+      helpers.soundProfileSub({ key: "x", name: "X", maxDb: -38.5 }),
+      "Max. −38,5 dB"
+    );
+    assert.equal(
+      helpers.soundProfileSub({ key: "x", name: "X", preset: "MLP Flat" }),
+      "MLP Flat"
+    );
+  });
+
+  test("soundProfileStatus distinguishes pending, armed-while-off, active, and manual", () => {
+    assert.equal(
+      helpers.soundProfileStatus(
+        { state: "on", soundProfiles: PROFILES, activeSoundProfile: "kino_front" },
+        "baby"
+      ),
+      "Baby Safe wird aktiviert…"
+    );
+    assert.equal(
+      helpers.soundProfileStatus({
+        state: "off",
+        soundProfiles: PROFILES,
+        activeSoundProfile: "baby",
+      }),
+      "Vorgemerkt · Baby Safe · Max. −38 dB"
+    );
+    assert.equal(
+      helpers.soundProfileStatus({
+        state: "on",
+        soundProfiles: PROFILES,
+        activeSoundProfile: "baby",
+      }),
+      "Baby Safe · Max. −38 dB"
+    );
+    assert.equal(
+      helpers.soundProfileStatus({
+        state: "on",
+        soundProfiles: PROFILES,
+        activeSoundProfile: null,
+      }),
+      "Manuell"
+    );
+  });
+
+  test("isVolumeAtCap detects when volume hits the active profile ceiling", () => {
+    assert.equal(helpers.isVolumeAtCap("-38.0", { maxDb: -38 }), true);
+    assert.equal(helpers.isVolumeAtCap("-40.0", { maxDb: -38 }), false);
+    assert.equal(helpers.isVolumeAtCap("unavailable", { maxDb: -38 }), false);
+  });
+
+  test("Home renders Klang tiles with concise German ceiling sublines and active state", () => {
+    const card = Object.create(KinoCard.prototype);
+    card._kino = {
+      state: "on",
+      soundProfiles: PROFILES,
+      activeSoundProfile: "baby",
+      controls: {},
+    };
+    card._view = { soundOpen: false, pendingSoundProfile: null };
+    card._hass = { states: {} };
+
+    const html = card._renderSoundProfiles();
+    assert.match(html, /Klang/);
+    assert.match(html, /Baby Safe · Max\. −38 dB/);
+    assert.match(
+      html,
+      /data-act="sound-profile" data-key="baby"[\s\S]*?aria-pressed="true"/
+    );
+    assert.match(html, /Max\. −38 dB/);
+    assert.match(html, /−30 dB/);
+  });
+
+  test("pending sound profile does not claim active state before confirmation", () => {
+    const card = Object.create(KinoCard.prototype);
+    card._kino = {
+      state: "on",
+      soundProfiles: PROFILES,
+      activeSoundProfile: "kino_front",
+      controls: {},
+    };
+    card._view = { soundOpen: false, pendingSoundProfile: "baby" };
+    card._hass = { states: {} };
+
+    const html = card._renderSoundProfiles();
+    assert.match(html, /Baby Safe wird aktiviert…/);
+    assert.doesNotMatch(html, /aria-pressed="true"/);
+  });
+
+  test("two-row footer opens drawer above controls and disables + at ceiling", () => {
+    const card = Object.create(KinoCard.prototype);
+    card._kino = {
+      state: "on",
+      activity: "appletv",
+      activities: [{ key: "appletv", name: "Apple TV" }],
+      entities: { player: "media_player.kino", volume: "number.kino_vol" },
+      controls: {},
+      volume: { minDb: -60, maxDb: -38, globalMaxDb: -25, stepDb: 2 },
+      soundProfiles: PROFILES,
+      activeSoundProfile: "baby",
+    };
+    card._view = { footerSoundOpen: true, pendingSoundProfile: null };
+    card._hass = {
+      states: {
+        "media_player.kino": { state: "on", attributes: { is_volume_muted: false } },
+        "number.kino_vol": { state: "-38.0", attributes: {} },
+      },
+    };
+
+    const html = card._renderFooter();
+    assert.match(html, /data-act="toggle-footer-sound"/);
+    assert.match(html, /foot-sp-btn capped/);
+    assert.match(html, /id="kino-foot-sp-drawer"/);
+    // Drawer opens above the pinned activity & volume rows so volume buttons stay anchored.
+    assert.ok(html.indexOf("foot-sp-drawer") < html.indexOf("footrow"));
+    assert.ok(html.indexOf("footrow") < html.indexOf("volrow"));
+    assert.match(html, /data-act="vol" data-key="up"[^>]*disabled/);
+  });
+
+  test("Escape dismisses the open footer sound drawer", () => {
+    const card = Object.create(KinoCard.prototype);
+    card._view = { footerSoundOpen: true, main: "home" };
+    let rendered = false;
+    card._render = () => {
+      rendered = true;
+    };
+    let prevented = false;
+    card._onKeyDown({
+      key: "Escape",
+      preventDefault: () => {
+        prevented = true;
+      },
+    });
+    assert.equal(card._view.footerSoundOpen, false);
+    assert.equal(prevented, true);
+    assert.equal(rendered, true);
+  });
+});

@@ -11,7 +11,7 @@
  * an Authorization header.
  */
 
-const CARD_VERSION = "0.11.0";
+const CARD_VERSION = "0.12.0";
 
 /* ------------------------------------------------------------------ *
  * Pure helpers — kept free of DOM so they can be unit-tested (NFR-6). *
@@ -156,6 +156,62 @@ export const helpers = {
     const value = Number(db);
     if (db == null || db === "" || Number.isNaN(value)) return "—";
     return `${value.toFixed(1)} dB`;
+  },
+
+  /** Format a dB value in German typography: `−38 dB` / `−38,5 dB`. */
+  formatDb(value) {
+    if (value == null || value === "" || Number.isNaN(Number(value))) return "";
+    const n = Number(value);
+    const abs = Number.isInteger(n)
+      ? String(Math.abs(n))
+      : Math.abs(n).toFixed(1).replace(".", ",");
+    const sign = n < 0 ? "−" : "";
+    return `${sign}${abs} dB`;
+  },
+
+  /** Compact secondary line on a sound-profile tile — prioritises ceiling so
+   *  170px phone tiles stay readable without ellipsis. */
+  soundProfileSub(profile) {
+    if (!profile) return "";
+    if (profile.maxDb != null && !Number.isNaN(Number(profile.maxDb))) {
+      return `Max. ${helpers.formatDb(profile.maxDb)}`;
+    }
+    if (profile.volume != null && !Number.isNaN(Number(profile.volume))) {
+      return helpers.formatDb(profile.volume);
+    }
+    if (profile.preset) return profile.preset;
+    return "";
+  },
+
+  /** Right-hand status text for the Klang section heading (honest pending/armed/active). */
+  soundProfileStatus(kino, pendingKey = null) {
+    const profiles = (kino && kino.soundProfiles) || [];
+    if (pendingKey) {
+      const pending = profiles.find((p) => p.key === pendingKey);
+      return pending ? `${pending.name} wird aktiviert…` : "Wird aktiviert…";
+    }
+    const activeKey = kino && kino.activeSoundProfile;
+    const active = profiles.find((p) => p.key === activeKey) || null;
+    if (active) {
+      const off = kino.state === "off";
+      const cap =
+        active.maxDb != null && !Number.isNaN(Number(active.maxDb))
+          ? ` · Max. ${helpers.formatDb(active.maxDb)}`
+          : "";
+      return `${off ? "Vorgemerkt · " : ""}${active.name}${cap}`;
+    }
+    return kino && kino.state === "off" ? "Standard" : "Manuell";
+  },
+
+  /** True when the reported volume has reached the active profile ceiling. */
+  isVolumeAtCap(db, volume) {
+    if (!volume || volume.maxDb == null) return false;
+    const current = Number(db);
+    const maxDb = Number(volume.maxDb);
+    if (db == null || db === "" || Number.isNaN(current) || Number.isNaN(maxDb)) {
+      return false;
+    }
+    return current >= maxDb - 0.05;
   },
 
   /** The meta line under a poster: `2016 · 106 Min · ★7.2`. */
@@ -848,6 +904,8 @@ const STYLES = `
      token; on a dark theme the two are the same colour. */
   --kino-goldInk: oklch(0.78 0.15 75);
   --kino-goldText: oklch(0.18 0.03 75);
+  --kino-cap-bg: oklch(0.78 0.15 75 / 0.14);
+  --kino-cap-border: oklch(0.78 0.15 75 / 0.45);
   --kino-teal: oklch(0.72 0.12 190);
   --kino-red: oklch(0.65 0.19 25);
   display: block;
@@ -868,6 +926,8 @@ const STYLES = `
     --kino-glyph: oklch(0.46 0.012 261);
     --kino-goldInk: oklch(0.55 0.13 62);
     --kino-goldText: oklch(0.18 0.03 75);
+    --kino-cap-bg: oklch(0.78 0.15 75 / 0.18);
+    --kino-cap-border: oklch(0.55 0.13 62 / 0.45);
   }
 }
 /* The mockup's frame: the footer pinned, the middle scrolls. A card
@@ -1079,6 +1139,78 @@ button { font-family: inherit; }
 /* An entity that was renamed or removed stays visible and greyed rather
    than leaving a hole in the grid nobody can explain (FR-36a). */
 .st-tile[aria-disabled="true"] { opacity: .45; }
+
+/* Sound profile tiles: same 12px tile family as Aktivität and Licht, with
+   a concise ceiling/loudness line that stays legible on 170px phone tiles. */
+.st-tile.sp-tile { min-height: 54px; height: auto; padding: 9px 12px; gap: 8px; }
+.st-tile:focus-visible,
+.st-row:focus-visible,
+.foot-sp-btn:focus-visible,
+.round:focus-visible,
+.pill:focus-visible {
+  outline: 2px solid var(--kino-gold);
+  outline-offset: 2px;
+}
+.st-tile.sp-pending { opacity: .72; }
+.sp-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.sp-text .nm { flex: none; line-height: 1.2; }
+.sp-sub {
+  font-size: 12px; font-weight: 500; color: var(--kino-text2);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.st-tile[aria-pressed="true"] .sp-sub { color: var(--kino-goldText); }
+.sp-lock {
+  display: inline-flex; align-items: center; flex-shrink: 0;
+  color: var(--kino-text2);
+}
+.st-tile[aria-pressed="true"] .sp-lock { color: var(--kino-goldText); }
+.sounddetails { padding: 12px 14px 14px; border-top: 1px solid var(--kino-hairline); }
+.sounddetails > div { margin-bottom: 0 !important; }
+
+/* Footer sound-profile trigger pill (lives in .footrow so .volrow never
+   crowds on a 390px phone) & upward-opening drawer with 48px+ tiles. */
+.foot-sp-btn {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 210px;
+  min-height: 36px; padding: 4px 10px; border-radius: 10px;
+  border: 1px solid var(--kino-border); background: var(--kino-surface2);
+  color: var(--kino-text); font-family: inherit; font-size: 12px; font-weight: 600;
+  cursor: pointer; min-width: 0; flex-shrink: 0;
+  transition: background .15s ease, border-color .15s ease;
+}
+.foot-sp-btn:hover { background: var(--kino-hover); }
+.foot-sp-btn.capped {
+  border-color: var(--kino-cap-border);
+  background: var(--kino-cap-bg);
+  color: var(--kino-text);
+}
+.foot-sp-btn.capped ha-icon,
+.foot-sp-btn.capped .sp-lock { color: var(--kino-goldInk); }
+.foot-sp-btn[aria-expanded="true"] { border-color: var(--kino-gold); }
+.foot-sp-btn ha-icon { --mdc-icon-size: 15px; flex-shrink: 0; color: var(--kino-glyph); }
+.foot-sp-btn .foot-sp-name {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.foot-sp-btn .foot-sp-chev {
+  display: inline-flex; align-items: center; color: var(--kino-text2);
+  transition: transform .16s ease;
+}
+.foot-sp-btn[aria-expanded="true"] .foot-sp-chev { transform: rotate(180deg); }
+.foot-sp-drawer {
+  margin-bottom: 10px; padding-bottom: 10px;
+  border-bottom: 1px solid var(--kino-hairline);
+  max-height: 220px; overflow-y: auto;
+}
+.foot-sp-drawer-head {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 8px; margin-bottom: 8px;
+}
+.cap-note {
+  display: flex; align-items: center; gap: 6px; margin-top: 10px;
+  font-size: 12px; font-weight: 600; color: var(--kino-text2);
+}
+.cap-note svg { color: var(--kino-goldInk); flex-shrink: 0; }
+.play-sp-sec { margin-bottom: 16px; display: flex; flex-direction: column; gap: 10px; }
 
 /* A grouped list card: 48px rows on one ground, split by a hairline.
    "Alles aus" and "Einzelne Lichter" are the design's two; "Ausschalten"
@@ -1703,6 +1835,11 @@ const SEARCH_ICON = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none"
 const CHEVRON_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none"
   stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>`;
 
+const LOCK_ICON = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none"
+  stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <rect x="4" y="11" width="16" height="10" rx="2"></rect>
+  <path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>`;
+
 const HEART_ICON = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
   <path d="M12 21s-7.5-4.7-10-9.3C.6 8.6 2.6 5 6.1 5c2 0 3.5 1 4.4 2.5.4.7 1.4.7 1.8 0C13.2 6 14.7 5 16.7 5c3.5 0 5.5 3.6 4.1 6.7C18.3 16.3 12 21 12 21z"></path></svg>`;
 
@@ -2007,6 +2144,13 @@ class KinoCard extends CardBase {
       // Most evenings the scenes are the whole interaction, so the per-light
       // list stays folded — and remembers being opened.
       lightsOpen: readStoredLightsOpen(),
+      // Advanced preset/upmixer dropdowns under Klang stay folded by default.
+      soundOpen: false,
+      playingSoundOpen: false,
+      // Footer quick-picker for switching sound profiles from any screen.
+      footerSoundOpen: false,
+      // Key of a sound profile currently being applied on the processor.
+      pendingSoundProfile: null,
       personQuery: "",
       detailId: null,
       detail: null,
@@ -2206,6 +2350,10 @@ class KinoCard extends CardBase {
       states[this._volumeEntity] && states[this._volumeEntity].state,
     ];
     const controls = this._kino.controls || {};
+    parts.push(
+      this._kino.activeSoundProfile || "",
+      this._kino.volume && this._kino.volume.maxDb
+    );
     for (const id of [
       this._entity("audioTrack"),
       this._entity("subtitleTrack"),
@@ -2731,6 +2879,12 @@ class KinoCard extends CardBase {
   _onKeyDown(event) {
     if (event.key !== "Escape") return;
     const view = this._view;
+    if (view.footerSoundOpen) {
+      event.preventDefault();
+      view.footerSoundOpen = false;
+      this._render();
+      return;
+    }
     const open =
       view.detailId ||
       view.playingOpen ||
@@ -3168,6 +3322,23 @@ class KinoCard extends CardBase {
       this._actionError = err.message;
     }
     await this._refreshState();
+  }
+
+  async _selectSoundProfile(key) {
+    if (!key || this._view.pendingSoundProfile) return;
+    this._view.footerSoundOpen = false;
+    this._view.pendingSoundProfile = key;
+    this._actionError = null;
+    this._render();
+    try {
+      await this._ws({ type: "kino/sound_profile/set", profile: key });
+    } catch (err) {
+      this._actionError = err.message || String(err);
+    } finally {
+      this._view.pendingSoundProfile = null;
+    }
+    await this._refreshState();
+    this._render();
   }
 
   async _restoreDevice(device) {
@@ -3943,6 +4114,7 @@ class KinoCard extends CardBase {
     // the tap you just made must not depend on where you happen to be.
     const home = this._view.main === "home";
     const lights = home ? this._renderLights() : "";
+    const soundProfiles = home ? this._renderSoundProfiles() : "";
     const lightsAbove = (this._kino.lights || {}).position === "above";
     // The bar is a sibling of .scroller, not a band inside it: .wrap is
     // already a column flexbox with the footer pinned, so a flex:0 0 auto
@@ -3954,6 +4126,7 @@ class KinoCard extends CardBase {
       lightsAbove ? lights : "",
       this._renderActivitySelector(),
       this._renderActivityHint(),
+      soundProfiles,
       lightsAbove ? "" : lights,
       home ? "" : this._renderErrorPowerOff(),
       this._renderDeviceChips(),
@@ -4207,6 +4380,129 @@ class KinoCard extends CardBase {
       (state && state.attributes && state.attributes.friendly_name) ||
       control.entity
     );
+  }
+
+  /** Shared 2-column sound-profile tile grid (Home, Playing Sheet, Footer). */
+  _renderSoundProfileGrid() {
+    const k = this._kino;
+    const profiles = (k && k.soundProfiles) || [];
+    if (!profiles.length) return "";
+    const activeKey = k.activeSoundProfile;
+    const pendingKey = this._view && this._view.pendingSoundProfile;
+    const anyIcon = profiles.some((p) => p.icon);
+
+    const tiles = profiles
+      .map((profile) => {
+        const isPending = pendingKey === profile.key;
+        const pressed = !pendingKey && profile.key === activeKey;
+        const sub = isPending
+          ? "Wird aktiviert…"
+          : helpers.soundProfileSub(profile);
+        const hasCap = profile.maxDb != null && !Number.isNaN(Number(profile.maxDb));
+        const desc = [
+          profile.name,
+          profile.volume != null ? helpers.formatDb(profile.volume) : null,
+          hasCap ? `Max. ${helpers.formatDb(profile.maxDb)}` : null,
+          profile.sticky ? "Bleibt beim Aktivitätswechsel aktiv" : null,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        return `<button class="st-tile sp-tile${isPending ? " sp-pending" : ""}"
+          data-act="sound-profile" data-key="${this._esc(profile.key)}"
+          aria-pressed="${pressed}"${pendingKey ? " disabled" : ""}
+          title="${this._esc(desc)}">
+          ${
+            anyIcon
+              ? `<span class="ic">${
+                  profile.icon
+                    ? `<ha-icon icon="${this._esc(profile.icon)}"></ha-icon>`
+                    : ""
+                }</span>`
+              : ""
+          }
+          <span class="sp-text">
+            <span class="nm">${this._esc(profile.name)}</span>
+            ${sub ? `<span class="sp-sub">${this._esc(sub)}</span>` : ""}
+          </span>
+          ${hasCap ? `<span class="sp-lock" title="${pressed ? "Lautstärkebegrenzung aktiv" : "Mit Lautstärkebegrenzung"}">${LOCK_ICON}</span>` : ""}
+        </button>`;
+      })
+      .join("");
+    return `<div class="st-grid">${tiles}</div>`;
+  }
+
+  /**
+   * Sound profiles as one-tap tiles on Home — independent of the activity.
+   *
+   * Lets you switch processor preset, upmixer, target loudness and an
+   * optional volume ceiling (such as Baby Safe) in one tap, or pre-arm a
+   * profile before starting a film or streaming activity.
+   */
+  _renderSoundProfiles() {
+    const k = this._kino;
+    const profiles = (k && k.soundProfiles) || [];
+    if (!profiles.length) return "";
+
+    const pendingKey = this._view && this._view.pendingSoundProfile;
+    const active = profiles.find((p) => p.key === k.activeSoundProfile) || null;
+    const statusText = helpers.soundProfileStatus(k, pendingKey);
+    const rawSelects = this._renderSoundSelects();
+    const details = rawSelects
+      ? `<div class="st-list">
+           <button class="st-row" data-act="sound-toggle-details"
+             aria-expanded="${!!this._view.soundOpen}">
+             <span>Klangdetails</span>
+             <span class="sp"></span>
+             <span class="ct">Preset &amp; Raumklang</span>
+             <span class="chev">${CHEVRON_ICON}</span>
+           </button>
+           ${
+             this._view.soundOpen
+               ? `<div class="sounddetails">${rawSelects}</div>`
+               : ""
+           }
+         </div>`
+      : "";
+
+    return `<div class="maxcol" style="padding:0 20px"><div class="st-sec">
+      <div class="st-sechead">
+        <div class="st-h">Klang</div>
+        <div class="sp"></div>
+        <div class="st-meta" aria-live="polite" style="font-weight:600;color:${
+          active || pendingKey ? "var(--kino-goldInk)" : "var(--kino-text2)"
+        }">${this._esc(statusText)}</div>
+      </div>
+      ${this._renderSoundProfileGrid()}
+      ${details}
+    </div></div>`;
+  }
+
+  /** Active sound profile trigger pill in .footrow (leaves .volrow uncrowded). */
+  _renderFooterSoundButton() {
+    const k = this._kino;
+    const profiles = (k && k.soundProfiles) || [];
+    if (!profiles.length) return "";
+    const pendingKey = this._view && this._view.pendingSoundProfile;
+    const pending = pendingKey ? profiles.find((p) => p.key === pendingKey) : null;
+    const active = !pending
+      ? profiles.find((p) => p.key === k.activeSoundProfile) || null
+      : null;
+    const capped = !!(active && active.maxDb != null);
+    const label = pending
+      ? `${pending.name}…`
+      : active
+        ? active.name
+        : "Klang";
+    return `<button class="foot-sp-btn${capped ? " capped" : ""}"
+      data-act="toggle-footer-sound"
+      aria-expanded="${!!this._view.footerSoundOpen}"
+      aria-controls="kino-foot-sp-drawer"
+      aria-label="Klangprofil: ${this._esc(helpers.soundProfileStatus(k, pendingKey))}"
+      title="Klangprofil wechseln">
+      ${capped ? `<span class="sp-lock">${LOCK_ICON}</span>` : `<ha-icon icon="${this._esc((active && active.icon) || "mdi:tune-variant")}"></ha-icon>`}
+      <span class="foot-sp-name">${this._esc(label)}</span>
+      <span class="foot-sp-chev">${CHEVRON_ICON}</span>
+    </button>`;
   }
 
   /**
@@ -5797,7 +6093,16 @@ class KinoCard extends CardBase {
           <button class="seek" data-act="seek" data-key="${SEEK_STEP_SECONDS}" title="10 Sekunden vor">${SEEK_STEP_SECONDS}⟳</button>
           ${this._episodeNavButton("next", item)}
         </div>
-        <div class="audiopanel">${this._renderVolumeRow(true)}</div>
+        ${
+          this._actionError
+            ? `<div class="warnbox" role="alert">${this._esc(this._actionError)}</div>`
+            : ""
+        }
+        <div class="audiopanel">
+          ${this._renderVolumeRow(true)}
+          ${this._renderActiveCapNote()}
+        </div>
+        ${this._renderPlayingSoundProfiles()}
         ${this._renderPlayerSelects()}
         ${this._renderPlayingOverview(item)}
         ${this._renderPeople(item || {})}
@@ -5861,23 +6166,46 @@ class KinoCard extends CardBase {
     return badges ? `<div class="formats">${badges}</div>` : "";
   }
 
-  /** Klang, Raumklang, Tonspur and Untertitel as one 2×2 block. */
+  /** Tonspur and Untertitel (plus Preset/Raumklang when no sound profiles exist). */
   _renderPlayerSelects() {
     const controls = this._kino.controls || {};
-    // "none" is what the Trinnov reports when nothing is upmixed, but it
-    // refuses it as a choice — see `_renderSoundSelects`.
-    const blocks = [
-      [controls.preset, "Klang", []],
-      [controls.upmixer, "Raumklang", ["none"]],
-      [this._entity("audioTrack"), "Tonspur", []],
-      [this._entity("subtitleTrack"), "Untertitel", []],
-    ]
+    const hasProfiles = ((this._kino && this._kino.soundProfiles) || []).length > 0;
+    const items = hasProfiles
+      ? [
+          [this._entity("audioTrack"), "Tonspur", []],
+          [this._entity("subtitleTrack"), "Untertitel", []],
+        ]
+      : [
+          [controls.preset, "Preset", []],
+          [controls.upmixer, "Raumklang", ["none"]],
+          [this._entity("audioTrack"), "Tonspur", []],
+          [this._entity("subtitleTrack"), "Untertitel", []],
+        ];
+    const blocks = items
       .map(([entityId, label, hidden]) =>
         this._entitySelectBlock(entityId, label, hidden)
       )
       .filter(Boolean);
-    if (!blocks.length) return "";
-    return `<div class="selgrid">${blocks.join("")}</div>`;
+    const grid = blocks.length ? `<div class="selgrid">${blocks.join("")}</div>` : "";
+    if (!hasProfiles) return grid;
+    const rawSound = this._renderSoundSelects();
+    const details = rawSound
+      ? `<div class="st-list" style="margin-bottom:20px">
+           <button class="st-row" data-act="playing-sound-toggle-details"
+             aria-expanded="${!!this._view.playingSoundOpen}">
+             <span>Klangdetails</span>
+             <span class="sp"></span>
+             <span class="ct">Preset &amp; Raumklang</span>
+             <span class="chev">${CHEVRON_ICON}</span>
+           </button>
+           ${
+             this._view.playingSoundOpen
+               ? `<div class="sounddetails">${rawSound}</div>`
+               : ""
+           }
+         </div>`
+      : "";
+    return grid + details;
   }
 
   /** The synopsis, under its own heading and above the cast. */
@@ -5932,30 +6260,58 @@ class KinoCard extends CardBase {
     const db = volumeEntity ? this._hass.states[volumeEntity]?.state : null;
     const dimEntity = (this._kino.controls || {}).dim;
     const dimmed = dimEntity && this._hass.states[dimEntity]?.state === "on";
-    return `<div class="volrow" style="${withDim ? "justify-content:flex-start" : ""}">
+    const atCap = helpers.isVolumeAtCap(db, this._kino.volume);
+    const maxDb = this._kino.volume && this._kino.volume.maxDb;
+    return `<div class="volrow" style="justify-content:flex-start">
       <button class="pill" data-act="mute" aria-pressed="${!!muted}">Stumm</button>
       ${
         withDim && dimEntity
           ? `<button class="pill" data-act="dim" aria-pressed="${!!dimmed}">Dim</button>`
           : ""
       }
-      ${withDim ? '<div style="flex:1"></div>' : ""}
-      <button class="round" data-act="vol" data-key="down">–</button>
+      <div style="flex:1"></div>
+      <button class="round" data-act="vol" data-key="down" aria-label="Leiser">–</button>
       <span class="volval">${this._esc(helpers.formatVolume(db, muted))}</span>
-      <button class="round" data-act="vol" data-key="up">+</button>
+      <button class="round" data-act="vol" data-key="up" aria-label="Lauter"${
+        atCap
+          ? ` disabled title="Begrenzt auf ${this._esc(helpers.formatDb(maxDb))}"`
+          : ""
+      }>+</button>
+    </div>`;
+  }
+
+  _renderActiveCapNote() {
+    const k = this._kino;
+    const profiles = (k && k.soundProfiles) || [];
+    const active = profiles.find((p) => p.key === k.activeSoundProfile) || null;
+    if (!active || active.maxDb == null) return "";
+    return `<div class="cap-note" aria-live="polite">${LOCK_ICON}<span>Begrenzt auf ${this._esc(helpers.formatDb(active.maxDb))} (${this._esc(active.name)})</span></div>`;
+  }
+
+  _renderPlayingSoundProfiles() {
+    const k = this._kino;
+    const profiles = (k && k.soundProfiles) || [];
+    if (!profiles.length) return "";
+    const pendingKey = this._view && this._view.pendingSoundProfile;
+    const active = profiles.find((p) => p.key === k.activeSoundProfile) || null;
+    const statusText = helpers.soundProfileStatus(k, pendingKey);
+    return `<div class="play-sp-sec">
+      <div class="st-sechead">
+        <div class="st-h">Klangprofil</div>
+        <div class="sp"></div>
+        <div class="st-meta" aria-live="polite" style="font-weight:600;color:${
+          active || pendingKey ? "var(--kino-goldInk)" : "var(--kino-text2)"
+        }">${this._esc(statusText)}</div>
+      </div>
+      ${this._renderSoundProfileGrid()}
     </div>`;
   }
 
   /** Preset and upmixer, straight off the processor's own option lists. */
   _renderSoundSelects() {
     const controls = this._kino.controls || {};
-    // The Trinnov reports "none" as its upmixer when nothing is upmixed, but
-    // refuses it as a *choice* — selecting it fails with "Unknown upmixer
-    // option". "auto" is the settable equivalent, and it is already listed.
-    // Labels name the function, not the brand (F9): the second user does not
-    // know what a Trinnov is.
     const blocks = [
-      [controls.preset, "Klang", []],
+      [controls.preset, "Preset", []],
       [controls.upmixer, "Raumklang", ["none"]],
     ]
       .map(([entityId, label, hidden]) =>
@@ -6631,14 +6987,28 @@ class KinoCard extends CardBase {
     const state = player ? this._hass.states[player] : null;
     const playing = state && ["playing", "paused"].includes(state.state);
     const volume = this._renderVolumeRow(false);
+    const footSp = this._renderFooterSoundButton();
+    const pendingKey = this._view && this._view.pendingSoundProfile;
+    const soundDrawer =
+      this._view.footerSoundOpen && (k.soundProfiles || []).length
+        ? `<div class="foot-sp-drawer" id="kino-foot-sp-drawer">
+             <div class="foot-sp-drawer-head">
+               <span class="st-h">Klangprofil</span>
+               <span class="st-meta" aria-live="polite">${this._esc(helpers.soundProfileStatus(k, pendingKey))}</span>
+             </div>
+             ${this._renderSoundProfileGrid()}
+           </div>`
+        : "";
 
     if (!playing) {
       const current = this._currentActivity;
       return `<footer>
+        ${soundDrawer}
         <div class="footrow">
-          <div style="flex:1;font-size:12px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+          <div style="flex:1;font-size:13px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
             ${this._esc(current ? current.name : "")}
           </div>
+          ${footSp}
         </div>
         ${volume}
       </footer>`;
@@ -6650,6 +7020,7 @@ class KinoCard extends CardBase {
     const pct = duration ? Math.min(100, (position / duration) * 100) : 0;
     const art = attrs.entity_picture;
     return `<footer>
+      ${soundDrawer}
       <div class="footrow">
         <div class="footthumb" data-act="expand-playing">
           ${art ? `<img src="${this._esc(art)}" alt="" onerror="this.style.display='none'">` : ""}
@@ -6664,6 +7035,7 @@ class KinoCard extends CardBase {
             <span data-time="duration" style="font-size:10px;color:var(--kino-text3);flex-shrink:0">${helpers.formatTime(duration)}</span>
           </div>
         </div>
+        ${footSp}
         <button class="round" style="background:var(--kino-gold);color:var(--kino-goldText)"
           data-act="transport" data-key="${state.state === "playing" ? "media_pause" : "media_play"}">
           ${state.state === "playing" ? "⏸" : "▶"}
@@ -6689,7 +7061,23 @@ class KinoCard extends CardBase {
         await this._activate(key);
         await this._openActivity(key);
         break;
+      case "sound-profile":
+        await this._selectSoundProfile(key);
+        break;
+      case "sound-toggle-details":
+        view.soundOpen = !view.soundOpen;
+        this._render();
+        break;
+      case "playing-sound-toggle-details":
+        view.playingSoundOpen = !view.playingSoundOpen;
+        this._render();
+        break;
+      case "toggle-footer-sound":
+        view.footerSoundOpen = !view.footerSoundOpen;
+        this._render();
+        break;
       case "ask-power-off":
+        view.footerSoundOpen = false;
         view.powerConfirm = true;
         this._render();
         break;

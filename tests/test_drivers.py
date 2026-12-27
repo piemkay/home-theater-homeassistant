@@ -539,6 +539,32 @@ class TestTrinnov:
         assert services == [("select", "select_option"), ("remote", "send_command")]
         assert bridge.calls[-1][2]["command"] == ["volume_set -30.0"]
 
+    async def test_lowering_volume_lands_before_preset_switch(self, bridge):
+        """Stepping into a quieter profile attenuates before changing preset."""
+        spec = DeviceSpec(
+            key="trinnov",
+            driver="trinnov",
+            name="Trinnov",
+            entities={
+                **TRINNOV_SPEC.entities,
+                "preset": "select.trinnov_altitude_14683197_preset",
+            },
+        )
+        driver = build_driver(bridge, spec)
+        bridge.set("media_player.trinnov_altitude_14683197", "on")
+        bridge.set(
+            "select.trinnov_altitude_14683197_preset",
+            "Front Bass Boost",
+            options=["Front Bass Boost", "Front Baby Safe"],
+        )
+        bridge.set("sensor.trinnov_altitude_14683197_volume", "-30.0")
+
+        await driver.apply({"preset": "Front Baby Safe", "volume": -50.0})
+
+        services = [(domain, service) for domain, service, _ in bridge.calls]
+        assert services == [("remote", "send_command"), ("select", "select_option")]
+        assert bridge.calls[0][2]["command"] == ["volume_set -50.0"]
+
     async def test_the_level_just_set_is_reported_at_once(self, bridge, driver):
         """The processor's sensor lags the command by a second or two.
 

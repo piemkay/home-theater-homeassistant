@@ -24,6 +24,7 @@ from .model import (
     LightPanel,
     LightPosition,
     PowerTarget,
+    SoundProfile,
 )
 
 SCHEMA_VERSION = 1
@@ -57,6 +58,19 @@ _ACTIVITY_KEYS = frozenset(
         "light_scene",
         "icon",
         "handoff_text",
+        "sound_profile",
+    }
+)
+
+_SOUND_PROFILE_KEYS = frozenset(
+    {
+        "name",
+        "icon",
+        "preset",
+        "upmixer",
+        "volume",
+        "max_db",
+        "sticky",
     }
 )
 
@@ -500,6 +514,16 @@ def _parse_activity(
             )
         )
 
+    sound_profile = raw.get("sound_profile")
+    if sound_profile is not None and not isinstance(sound_profile, str):
+        errors.append(
+            ConfigError(
+                f"{path}.sound_profile",
+                f"erwartet Text, gefunden {sound_profile!r}",
+            )
+        )
+        sound_profile = None
+
     return ActivityDef(
         key=key,
         name=str(raw.get("name") or key),
@@ -509,6 +533,111 @@ def _parse_activity(
         light_scene=light_scene if isinstance(light_scene, str) else None,
         icon=raw.get("icon"),
         handoff_text=raw.get("handoff_text"),
+        sound_profile=sound_profile or None,
+    )
+
+
+def _validate_sound_profile_levels(
+    path: str,
+    volume: float | None,
+    max_db: float | None,
+    min_db: float,
+    errors: list[ConfigError],
+) -> None:
+    if max_db is not None:
+        if max_db <= min_db:
+            errors.append(
+                ConfigError(
+                    f"{path}.max_db",
+                    f"muss größer als min_db ({min_db}) sein, ist {max_db}",
+                )
+            )
+        elif max_db > 0.0:
+            errors.append(
+                ConfigError(
+                    f"{path}.max_db",
+                    f"darf höchstens 0.0 dB sein, ist {max_db}",
+                )
+            )
+    if volume is not None:
+        if volume < min_db:
+            errors.append(
+                ConfigError(
+                    f"{path}.volume",
+                    f"darf nicht unter min_db ({min_db}) liegen, ist {volume}",
+                )
+            )
+        if max_db is not None and volume > max_db:
+            errors.append(
+                ConfigError(
+                    f"{path}.volume",
+                    f"darf max_db ({max_db}) nicht überschreiten, ist {volume}",
+                )
+            )
+
+
+def _parse_sound_profile(
+    key: str,
+    raw: Any,
+    *,
+    min_db: float,
+    errors: list[ConfigError],
+) -> SoundProfile | None:
+    path = f"sound_profiles.{key}"
+    if not isinstance(raw, Mapping):
+        errors.append(ConfigError(path, "erwartet ein Objekt"))
+        return None
+    _unknown_keys(raw, _SOUND_PROFILE_KEYS, path, errors)
+
+    def _opt_str(field_name: str) -> str | None:
+        val = raw.get(field_name)
+        if val is None or val == "":
+            return None
+        if not isinstance(val, str):
+            errors.append(
+                ConfigError(f"{path}.{field_name}", f"erwartet Text, gefunden {val!r}")
+            )
+            return None
+        return val
+
+    preset = _opt_str("preset")
+    upmixer = _opt_str("upmixer")
+    icon = _opt_str("icon")
+    name = _opt_str("name") or key
+
+    volume_raw = raw.get("volume")
+    volume = (
+        None
+        if volume_raw is None or volume_raw == ""
+        else _as_float(volume_raw, f"{path}.volume", errors)
+    )
+    max_db_raw = raw.get("max_db")
+    max_db = (
+        None
+        if max_db_raw is None or max_db_raw == ""
+        else _as_float(max_db_raw, f"{path}.max_db", errors)
+    )
+    _validate_sound_profile_levels(path, volume, max_db, min_db, errors)
+
+    sticky_val = _as_bool(raw.get("sticky", False), f"{path}.sticky", errors)
+
+    if preset is None and upmixer is None and volume is None and max_db is None:
+        errors.append(
+            ConfigError(
+                path,
+                "mindestens preset, upmixer, volume oder max_db erforderlich",
+            )
+        )
+
+    return SoundProfile(
+        key=key,
+        name=name,
+        icon=icon,
+        preset=preset,
+        upmixer=upmixer,
+        volume=volume,
+        max_db=max_db,
+        sticky=False if sticky_val is None else sticky_val,
     )
 
 
@@ -646,6 +775,30 @@ def validate(document: Any) -> KinoConfig:  # noqa: C901, PLR0912, PLR0915
 
     lights = _parse_lights(settings.get("lights"), errors)
 
+    effective_min_db = -60.0 if min_db is None else min_db
+    sound_profiles_raw = document.get("sound_profiles")
+    sound_profiles: dict[str, SoundProfile] = {}
+    if sound_profiles_raw is not None:
+        if not isinstance(sound_profiles_raw, Mapping):
+            errors.append(ConfigError("sound_profiles", "erwartet ein Objekt"))
+        else:
+            for key, raw in sound_profiles_raw.items():
+                parsed_profile = _parse_sound_profile(
+                    str(key), raw, min_db=effective_min_db, errors=errors
+                )
+                if parsed_profile is not None:
+                    sound_profiles[str(key)] = parsed_profile
+
+    for act_key, activity in activities.items():
+        if activity.sound_profile and activity.sound_profile not in sound_profiles:
+            errors.append(
+                ConfigError(
+                    f"activities.{act_key}.sound_profile",
+                    f"unbekanntes Klangprofil {activity.sound_profile!r} "
+                    f"(definiert: {', '.join(sorted(sound_profiles)) or 'keine'})",
+                )
+            )
+
     if errors:
         raise ConfigErrors(errors)
 
@@ -656,21 +809,30 @@ def validate(document: Any) -> KinoConfig:  # noqa: C901, PLR0912, PLR0915
     # wrong coupling (FR-115). It is still worth noticing (a stray device in a
     # hand-edited file is likely a typo), so it is surfaced in amber.
     mentioned = {d for a in activities.values() for d in a.devices}
-    warnings = tuple(
+    warning_list = [
         (f"devices.{key}", "wird von keiner Aktivität verwendet")
         for key in sorted(set(devices) - mentioned)
-    )
+    ]
+    if sound_profiles and not volume_device:
+        warning_list.append(
+            (
+                "sound_profiles",
+                "Klangprofile benötigen ein Lautstärke-Gerät (settings.volume.device)",
+            )
+        )
+    warnings = tuple(warning_list)
 
     return KinoConfig(
         devices=devices,
         activities=activities,
         off_activity=off_activity,
         volume_device=volume_device,
-        volume_min_db=-60.0 if min_db is None else min_db,
+        volume_min_db=effective_min_db,
         volume_max_db=-20.0 if max_db is None else max_db,
         volume_step_db=2.0 if step_db is None else step_db,
         shutdown_light_scene=shutdown_scene,
         lights=lights,
+        sound_profiles=sound_profiles,
         drift_debounce_seconds=20.0 if debounce is None else debounce,
         preferred_audio_language=settings.get("preferred_audio_language"),
         preferred_subtitle_language=settings.get("preferred_subtitle_language"),

@@ -23,6 +23,7 @@ from .const import (
     SERVICE_REFRESH_LIBRARY,
     SERVICE_RELOAD,
     SERVICE_RESTORE_DEVICE,
+    SERVICE_SET_SOUND_PROFILE,
 )
 from .coordinator import KinoCoordinator, KinoRuntimeData
 from .core.schema import ConfigErrors
@@ -104,7 +105,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # A transition still in flight must not outlive the entry — an abandoned
     # engine would keep driving hardware and pushing stale snapshots.
     await runtime.coordinator.engine.async_shutdown()
+    runtime.coordinator.async_detach_listeners()
     await runtime.coordinator.async_persist_durations()
+    await runtime.coordinator.async_persist_sound_profile()
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unloaded:
         hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
@@ -183,6 +186,14 @@ def _async_register_services(hass: HomeAssistant) -> None:  # noqa: C901
             if runtime.media is not None:
                 await runtime.media.refresh()
 
+    async def _set_sound_profile(call: ServiceCall) -> None:
+        key = call.data["profile"]
+        for coordinator in _coordinators(hass):
+            try:
+                await coordinator.async_select_sound_profile(key)
+            except KeyError as err:
+                raise HomeAssistantError(str(err)) from err
+
     hass.services.async_register(DOMAIN, SERVICE_RELOAD, _reload)
     hass.services.async_register(
         DOMAIN,
@@ -204,4 +215,10 @@ def _async_register_services(hass: HomeAssistant) -> None:  # noqa: C901
         schema=vol.Schema({vol.Required("device"): cv.string}),
     )
     hass.services.async_register(DOMAIN, SERVICE_REFRESH_LIBRARY, _refresh_library)
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SET_SOUND_PROFILE,
+        _set_sound_profile,
+        schema=vol.Schema({vol.Required("profile"): cv.string}),
+    )
     register_demo_services(hass)

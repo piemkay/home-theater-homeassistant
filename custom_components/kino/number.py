@@ -45,8 +45,11 @@ class KinoVolumeNumber(KinoEntity, NumberEntity):
     def __init__(self, coordinator: KinoCoordinator) -> None:
         super().__init__(coordinator, "volume")
         self._attr_native_min_value = coordinator.config.volume_min_db
-        self._attr_native_max_value = coordinator.config.volume_max_db
         self._attr_native_step = coordinator.config.volume_step_db
+
+    @property
+    def native_max_value(self) -> float:
+        return self.coordinator.effective_max_db
 
     @property
     def _driver(self) -> TrinnovDriver | None:
@@ -69,7 +72,8 @@ class KinoVolumeNumber(KinoEntity, NumberEntity):
             raise HomeAssistantError("Kein Lautstärke-Gerät konfiguriert")
 
         config = self.coordinator.config
-        clamped = min(max(value, config.volume_min_db), config.volume_max_db)
+        max_db = self.coordinator.effective_max_db
+        clamped = min(max(value, config.volume_min_db), max_db)
         if clamped != value:
             _LOGGER.debug(
                 "Lautstärke %.1f dB auf das Soft-Limit %.1f dB begrenzt",

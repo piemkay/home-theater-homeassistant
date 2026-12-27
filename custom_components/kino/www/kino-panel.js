@@ -16,7 +16,7 @@
  * app renders as a centered column; the navigation model never changes.
  */
 
-const PANEL_VERSION = "0.8.1";
+const PANEL_VERSION = "0.12.0";
 
 /* ------------------------------------------------------------------ *
  * Pure helpers — no DOM, so they can be unit-tested.                  *
@@ -36,6 +36,78 @@ export const panelHelpers = {
   /** Activities a document defines, in a stable order. */
   activityKeys(document) {
     return Object.keys(document?.activities || {});
+  },
+
+  /** Sound profiles a document defines, in a stable order. */
+  soundProfileKeys(document) {
+    return Object.keys(document?.sound_profiles || {});
+  },
+
+  /** Sound profiles as an ordered list of `{ key, ...fields }` for editing. */
+  soundProfiles(document) {
+    const raw = document?.sound_profiles || {};
+    return Object.entries(raw).map(([key, profile]) => ({
+      key,
+      name: profile?.name || "",
+      icon: profile?.icon || "",
+      preset: profile?.preset || "",
+      upmixer: profile?.upmixer || "",
+      volume: profile?.volume ?? "",
+      max_db: profile?.max_db ?? "",
+      sticky: !!profile?.sticky,
+    }));
+  },
+
+  /** Write sound profiles back into the document, dropping blank fields. */
+  setSoundProfiles(document, list) {
+    if (!list || !list.length) {
+      delete document.sound_profiles;
+      return document;
+    }
+    const out = {};
+    for (const item of list) {
+      const entry = {};
+      if (item.name) entry.name = item.name;
+      if (item.icon) entry.icon = item.icon;
+      if (item.preset) entry.preset = item.preset;
+      if (item.upmixer) entry.upmixer = item.upmixer;
+      if (item.volume !== "" && item.volume != null && !Number.isNaN(Number(item.volume))) {
+        entry.volume = Number(item.volume);
+      }
+      if (item.max_db !== "" && item.max_db != null && !Number.isNaN(Number(item.max_db))) {
+        entry.max_db = Number(item.max_db);
+      }
+      if (item.sticky) entry.sticky = true;
+      out[item.key] = entry;
+    }
+    document.sound_profiles = out;
+    return document;
+  },
+
+  /** A sound profile key that does not collide with existing profiles. */
+  uniqueSoundProfileKey(document, base) {
+    const existing = new Set(panelHelpers.soundProfileKeys(document));
+    const slug = panelHelpers.slugify(base || "profil");
+    if (!existing.has(slug)) return slug;
+    let n = 2;
+    while (existing.has(`${slug}_${n}`)) n += 1;
+    return `${slug}_${n}`;
+  },
+
+  /** Rename a sound profile key and update activity references. */
+  renameSoundProfileKey(document, oldKey, newKey) {
+    if (!oldKey || !newKey || oldKey === newKey) return document;
+    if (document.sound_profiles) {
+      document.sound_profiles = panelHelpers.renameObjectKey(
+        document.sound_profiles,
+        oldKey,
+        newKey
+      );
+    }
+    for (const activity of Object.values(document.activities || {})) {
+      if (activity.sound_profile === oldKey) activity.sound_profile = newKey;
+    }
+    return document;
   },
 
   /**
@@ -1249,6 +1321,8 @@ class KinoPanel extends PanelBase {
       sub = push.key;
     } else if (push?.screen === "lights") {
       title = "Licht";
+    } else if (push?.screen === "sound-profiles") {
+      title = "Klangprofile";
     } else if (push?.screen === "log") {
       title = "Verlauf";
     } else if (push?.screen === "raw") {
@@ -1381,6 +1455,7 @@ class KinoPanel extends PanelBase {
     if (push?.screen === "device") return this._renderDeviceEdit(push.key);
     if (push?.screen === "add-device") return this._renderAddDevice();
     if (push?.screen === "lights") return this._renderLights();
+    if (push?.screen === "sound-profiles") return this._renderSoundProfiles();
     if (push?.screen === "log") return this._renderLog();
     if (push?.screen === "raw") return this._renderRaw();
     if (push?.screen === "demo") return this._renderDemo();
@@ -1471,6 +1546,23 @@ class KinoPanel extends PanelBase {
           </select></div>
         <div class="frow"><span>Lichtszene</span>
           ${this._entitySelect("light-scene", key, activity.light_scene || "", ["scene"])}</div>
+        ${
+          panelHelpers.soundProfileKeys(doc).length
+            ? `<div class="frow"><span>Klangprofil</span>
+                <select data-field="activity-sound-profile" data-activity="${this._esc(key)}">
+                  <option value=""${!activity.sound_profile ? " selected" : ""}>— unverändert —</option>
+                  ${panelHelpers
+                    .soundProfileKeys(doc)
+                    .map((spKey) => {
+                      const sp = doc.sound_profiles[spKey];
+                      return `<option value="${this._esc(spKey)}"${
+                        activity.sound_profile === spKey ? " selected" : ""
+                      }>${this._esc(sp?.name || spKey)}</option>`;
+                    })
+                    .join("")}
+                </select></div>`
+            : ""
+        }
         <div class="frow"><span>Icon</span>
           <input class="mono" data-field="icon" data-activity="${this._esc(key)}"
             placeholder="mdi:…" value="${this._esc(activity.icon || "")}"></div>
@@ -1987,6 +2079,13 @@ class KinoPanel extends PanelBase {
         </span>
         ${CHEVRON}
       </button>
+      <button class="rowbtn" data-act="open-sound-profiles">
+        <span class="rowbody">
+          <span class="rowname">Klangprofile</span>
+          <span class="rowsub">Presets, Ziel-Lautstärke und Limits als Kacheln auf der Karte</span>
+        </span>
+        ${CHEVRON}
+      </button>
       <button class="rowbtn" data-act="open-log">
         <span class="rowbody">
           <span class="rowname">Verlauf</span>
@@ -2192,6 +2291,154 @@ class KinoPanel extends PanelBase {
       }
       ${rows || '<p class="sub" style="margin:0">Noch kein Eintrag.</p>'}
       <button class="dashed" data-act="light-add">+ Eintrag</button>
+    </div>`;
+  }
+
+  _renderSoundProfiles() {
+    const doc = this._document;
+    const profiles = panelHelpers.soundProfiles(doc);
+    const volDevice = doc.settings?.volume?.device;
+    const driverSettings =
+      (volDevice && this._meta.drivers?.[volDevice]?.settings) || {};
+    const presetOptions = driverSettings.preset?.options || [];
+    const upmixerOptions = (driverSettings.upmixer?.options || []).filter(
+      (o) => o !== "none"
+    );
+
+    const optHtml = (options, current, blankLabel) => {
+      const seen = new Set(options);
+      const list = [
+        `<option value=""${!current ? " selected" : ""}>${blankLabel}</option>`,
+      ];
+      if (current && !seen.has(current)) {
+        list.push(
+          `<option value="${this._esc(current)}" selected>${this._esc(current)}</option>`
+        );
+      }
+      for (const opt of options) {
+        list.push(
+          `<option value="${this._esc(opt)}"${
+            current === opt ? " selected" : ""
+          }>${this._esc(opt)}</option>`
+        );
+      }
+      return list.join("");
+    };
+
+    const formatDb = (v) => {
+      if (v === "" || v == null || Number.isNaN(Number(v))) return null;
+      const n = Number(v);
+      const abs = Number.isInteger(n)
+        ? String(Math.abs(n))
+        : Math.abs(n).toFixed(1).replace(".", ",");
+      return `${n < 0 ? "−" : ""}${abs} dB`;
+    };
+
+    const rows = profiles
+      .map((profile, index) => {
+        const volNum =
+          profile.volume === "" || profile.volume == null
+            ? null
+            : Number(profile.volume);
+        const maxNum =
+          profile.max_db === "" || profile.max_db == null
+            ? null
+            : Number(profile.max_db);
+        const exceedsCap =
+          volNum != null &&
+          maxNum != null &&
+          !Number.isNaN(volNum) &&
+          !Number.isNaN(maxNum) &&
+          volNum > maxNum;
+        const sub = [
+          formatDb(profile.volume),
+          maxNum != null ? `Max. ${formatDb(maxNum)}` : null,
+          profile.sticky ? "Bleibt aktiv" : null,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        return `<div class="card lightrow">
+          <div class="lighthead">
+            <span class="rowbody">
+              <span class="rowname">${this._esc(profile.name || profile.key)}</span>
+              <span class="rowkey">${this._esc(sub || profile.key)}</span>
+            </span>
+            <div class="lightmove">
+              <button class="movebtn" data-act="sp-up" data-key="${index}"
+                title="Nach oben" aria-label="Nach oben"${index === 0 ? " disabled" : ""}>↑</button>
+              <button class="movebtn" data-act="sp-down" data-key="${index}"
+                title="Nach unten" aria-label="Nach unten"${
+                  index === profiles.length - 1 ? " disabled" : ""
+                }>↓</button>
+              <button class="removebtn" data-act="sp-remove" data-key="${index}"
+                title="Entfernen" aria-label="Klangprofil entfernen">✕</button>
+            </div>
+          </div>
+          ${
+            exceedsCap
+              ? `<div class="notice error" role="alert">Ziel-Lautstärke (${this._esc(formatDb(volNum))}) überschreitet die Höchstlautstärke (${this._esc(formatDb(maxNum))}).</div>`
+              : ""
+          }
+          <label class="frow"><span>Name</span>
+            <input data-field="sp-name" data-key="${index}"
+              placeholder="z. B. Baby Safe"
+              value="${this._esc(profile.name)}"></label>
+          <label class="frow"><span>Schlüssel</span>
+            <input class="mono" data-field="sp-key" data-key="${index}"
+              value="${this._esc(profile.key)}"></label>
+          <label class="frow"><span>Preset</span>
+            <select data-field="sp-preset" data-key="${index}"${
+              !presetOptions.length && !profile.preset ? " disabled" : ""
+            }>
+              ${optHtml(
+                presetOptions,
+                profile.preset,
+                presetOptions.length ? "— unverändert —" : "— Prozessor aus —"
+              )}
+            </select></label>
+          <label class="frow"><span>Raumklang</span>
+            <select data-field="sp-upmixer" data-key="${index}"${
+              !upmixerOptions.length && !profile.upmixer ? " disabled" : ""
+            }>
+              ${optHtml(
+                upmixerOptions,
+                profile.upmixer,
+                upmixerOptions.length ? "— unverändert —" : "— Prozessor aus —"
+              )}
+            </select></label>
+          <label class="frow"><span>Lautstärke (dB)</span>
+            <input type="number" step="0.5" data-field="sp-volume" data-key="${index}"
+              placeholder="z. B. -50"
+              value="${this._esc(profile.volume === "" ? "" : String(profile.volume))}"></label>
+          <label class="frow"><span>Max. Lautstärke</span>
+            <input type="number" step="0.5" data-field="sp-max-db" data-key="${index}"
+              placeholder="Standard (${this._esc(formatDb(doc.settings?.volume?.max_db ?? -20))})"
+              value="${this._esc(profile.max_db === "" ? "" : String(profile.max_db))}"></label>
+          <label class="frow"><span>Symbol</span>
+            <input class="mono" data-field="sp-icon" data-key="${index}"
+              placeholder="mdi:tune-variant"
+              value="${this._esc(profile.icon)}"></label>
+          <div class="frow"><span>Bei Aktivitätswechsel beibehalten</span>
+            <button class="switch" role="switch" aria-checked="${profile.sticky}"
+              aria-label="${this._esc(profile.name || profile.key)} bei Aktivitätswechsel beibehalten"
+              data-act="sp-sticky" data-key="${index}">
+              <span class="knob"></span></button></div>
+        </div>`;
+      })
+      .join("");
+
+    return `<div class="stack">
+      ${this._renderErrors("sound_profiles")}
+      ${this._renderWarnings("sound_profiles")}
+      <p class="sub" style="margin:0">
+        Klangprofile kombinieren Preset, Raumklang, Ziel-Lautstärke und eine
+        optionale Höchstlautstärke — unabhängig von der laufenden Aktivität.
+        Aktivieren Sie „Bei Aktivitätswechsel beibehalten“ für Profile wie Baby
+        Safe, die beim Wechsel zu einer anderen Aktivität nicht überschrieben
+        werden sollen.
+      </p>
+      ${rows || '<p class="sub" style="margin:0">Noch kein Klangprofil konfiguriert.</p>'}
+      <button class="dashed" data-act="sp-add">+ Klangprofil</button>
     </div>`;
   }
 
@@ -2433,6 +2680,13 @@ class KinoPanel extends PanelBase {
         "Das Gerät und seine Verdrahtung werden entfernt, und aus jeder Aktivität, die es nutzt. Wirksam wird das erst mit „Speichern“.";
       confirmLabel = "Löschen";
       danger = true;
+    } else if (d.kind === "delete-sound-profile") {
+      title = `Klangprofil „${this._esc(d.name || d.key)}“ entfernen?`;
+      body = `Dieses Profil ist Standard für: ${this._esc(
+        (d.refs || []).join(", ")
+      )}. Die Zuordnung wird dort entfernt. Wirksam wird das erst mit „Speichern“.`;
+      confirmLabel = "Entfernen";
+      danger = true;
     } else if (d.kind === "demo-import") {
       title = "Demo-Daten einspielen?";
       body =
@@ -2504,6 +2758,14 @@ class KinoPanel extends PanelBase {
       }
       this._scheduleValidate();
       this._render();
+    } else if (dialog.kind === "delete-sound-profile") {
+      this._editSoundProfiles((list) => {
+        const idx = list.findIndex((p) => p.key === dialog.key);
+        if (idx !== -1) list.splice(idx, 1);
+        for (const act of Object.values(this._document.activities || {})) {
+          if (act.sound_profile === dialog.key) delete act.sound_profile;
+        }
+      });
     } else if (dialog.kind === "reset-durations") {
       this._render();
       await this._resetDurations(dialog.key || null);
@@ -2604,6 +2866,69 @@ class KinoPanel extends PanelBase {
         this._push = { screen: "lights" };
         this._notice = null;
         this._render();
+        break;
+      case "open-sound-profiles":
+        this._navPush();
+        this._push = { screen: "sound-profiles" };
+        this._notice = null;
+        this._render();
+        break;
+      case "sp-add":
+        this._editSoundProfiles((list) => {
+          const newKey = panelHelpers.uniqueSoundProfileKey(
+            this._document,
+            "profil"
+          );
+          list.push({
+            key: newKey,
+            name: "Neues Profil",
+            icon: "mdi:tune-variant",
+            preset: "",
+            upmixer: "",
+            volume: -40,
+            max_db: "",
+            sticky: false,
+          });
+        });
+        break;
+      case "sp-remove": {
+        const list = panelHelpers.soundProfiles(this._document);
+        const item = list[Number(key)];
+        if (!item) break;
+        const refs = Object.entries(this._document.activities || {})
+          .filter(([, act]) => act.sound_profile === item.key)
+          .map(([actKey, act]) => act.name || actKey);
+        if (refs.length) {
+          this._navPush();
+          this._dialog = {
+            kind: "delete-sound-profile",
+            key: item.key,
+            name: item.name || item.key,
+            refs,
+          };
+          this._render();
+        } else {
+          this._editSoundProfiles((items) => {
+            items.splice(Number(key), 1);
+          });
+        }
+        break;
+      }
+      case "sp-sticky":
+        this._editSoundProfiles((list) => {
+          const item = list[Number(key)];
+          if (item) item.sticky = !item.sticky;
+        });
+        break;
+      case "sp-up":
+      case "sp-down":
+        this._editSoundProfiles((list) => {
+          const from = Number(key);
+          const to = act === "sp-up" ? from - 1 : from + 1;
+          if (to < 0 || to >= list.length) return;
+          const [moved] = list.splice(from, 1);
+          list.splice(to, 0, moved);
+        });
         break;
       case "light-area-toggle":
         this._editLights((panel) => {
@@ -2841,6 +3166,14 @@ class KinoPanel extends PanelBase {
     this._render();
   }
 
+  _editSoundProfiles(mutate) {
+    const list = panelHelpers.soundProfiles(this._document);
+    mutate(list);
+    panelHelpers.setSoundProfiles(this._document, list);
+    this._scheduleValidate();
+    this._render();
+  }
+
   /** The live `path_map` object for a device, created on first use. */
   _pathMap(deviceKey) {
     const device = this._document.devices[deviceKey];
@@ -2900,6 +3233,37 @@ class KinoPanel extends PanelBase {
         if (el.value) doc.activities[activity].light_scene = el.value;
         else delete doc.activities[activity].light_scene;
         break;
+      case "activity-sound-profile":
+        if (el.value) doc.activities[activity].sound_profile = el.value;
+        else delete doc.activities[activity].sound_profile;
+        break;
+      case "sp-key": {
+        const list = panelHelpers.soundProfiles(doc);
+        const item = list[Number(key)];
+        if (!item) break;
+        const next = panelHelpers.slugify(el.value);
+        if (!next || next === item.key) {
+          this._render();
+          return;
+        }
+        const unique = panelHelpers.uniqueSoundProfileKey(doc, next);
+        panelHelpers.renameSoundProfileKey(doc, item.key, unique);
+        break;
+      }
+      case "sp-name":
+      case "sp-icon":
+      case "sp-preset":
+      case "sp-upmixer":
+      case "sp-volume":
+      case "sp-max-db": {
+        const list = panelHelpers.soundProfiles(doc);
+        const item = list[Number(key)];
+        if (!item) break;
+        const prop = field === "sp-max-db" ? "max_db" : field.slice(3);
+        item[prop] = el.value;
+        panelHelpers.setSoundProfiles(doc, list);
+        break;
+      }
       case "icon":
         if (el.value) doc.activities[activity].icon = el.value;
         else delete doc.activities[activity].icon;

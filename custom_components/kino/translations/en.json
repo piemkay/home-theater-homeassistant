@@ -29,6 +29,9 @@
       "activity": {
         "name": "Activity"
       },
+      "sound_profile": {
+        "name": "Sound profile"
+      },
       "audio_track": {
         "name": "Audio track"
       },

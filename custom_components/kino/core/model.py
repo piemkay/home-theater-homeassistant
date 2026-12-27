@@ -142,6 +142,27 @@ class DeviceRequirement:
 
 
 @dataclass(frozen=True)
+class SoundProfile:
+    """A named audio configuration applied independently of the activity.
+
+    Activities decide *what* is playing; sound profiles decide *how* the
+    room sounds — processor preset, upmixer, target loudness, and an
+    optional per-profile volume ceiling (e.g. a newborn-safe mode).
+    """
+
+    key: str
+    name: str
+    icon: str | None = None
+    preset: str | None = None
+    upmixer: str | None = None
+    volume: float | None = None
+    max_db: float | None = None
+    #: Keep this profile locked across activity transitions so starting a
+    #: movie never jumps back to a loud default (e.g. Baby Safe).
+    sticky: bool = False
+
+
+@dataclass(frozen=True)
 class ActivityDef:
     """A named target state of the room (FR-1)."""
 
@@ -153,6 +174,9 @@ class ActivityDef:
     light_scene: str | None = None
     icon: str | None = None
     handoff_text: str | None = None
+    #: Optional default sound profile applied when entering this activity
+    #: (unless a sticky sound profile is currently locked).
+    sound_profile: str | None = None
 
     def requires(self, device_key: str) -> bool:
         """Return True when this activity wants ``device_key`` powered on."""
@@ -249,6 +273,8 @@ class KinoConfig:
     shutdown_light_scene: str | None = None
     #: Manual light control offered by the card, independent of the activity.
     lights: LightPanel = field(default_factory=LightPanel)
+    #: Named audio profiles applied independently of the active activity.
+    sound_profiles: Mapping[str, SoundProfile] = field(default_factory=dict)
     drift_debounce_seconds: float = 20.0
     preferred_audio_language: str | None = None
     preferred_subtitle_language: str | None = None
@@ -262,6 +288,61 @@ class KinoConfig:
     def off(self) -> ActivityDef:
         """Return the activity that represents "everything off"."""
         return self.activities[self.off_activity]
+
+    def effective_max_db(self, profile_key: str | None) -> float:
+        """Return the active volume ceiling, honouring a profile's cap."""
+        profile = self.sound_profiles.get(profile_key) if profile_key else None
+        if profile is not None and profile.max_db is not None:
+            return profile.max_db
+        return self.volume_max_db
+
+    def apply_sound_profile(
+        self, activity: ActivityDef, profile_key: str | None
+    ) -> ActivityDef:
+        """Overlay ``profile_key`` onto the volume device's requirement.
+
+        Pure domain transform used by both the transition planner and dry-run
+        so a sticky safety profile (e.g. Baby Safe) overrides an activity's
+        default volume and preset before a single command is sent.
+        """
+        if not profile_key or not self.volume_device:
+            return activity
+        profile = self.sound_profiles.get(profile_key)
+        if profile is None or not activity.requires(self.volume_device):
+            return activity
+        req = activity.devices[self.volume_device]
+        settings = dict(req.settings)
+        if profile.preset is not None:
+            settings["preset"] = profile.preset
+        if profile.upmixer is not None:
+            settings["upmixer"] = profile.upmixer
+        max_db = self.effective_max_db(profile_key)
+        if profile.volume is not None:
+            settings["volume"] = min(max(profile.volume, self.volume_min_db), max_db)
+        elif profile.max_db is not None and "volume" in settings:
+            try:
+                if float(settings["volume"]) > max_db:
+                    settings["volume"] = max_db
+            except (TypeError, ValueError):
+                pass
+        updated_devices = dict(activity.devices)
+        updated_devices[self.volume_device] = DeviceRequirement(
+            device=req.device,
+            power=req.power,
+            settings=settings,
+            required=req.required,
+        )
+        return ActivityDef(
+            key=activity.key,
+            name=activity.name,
+            devices=updated_devices,
+            control_class=activity.control_class,
+            media=activity.media,
+            light_scene=activity.light_scene,
+            icon=activity.icon,
+            handoff_text=activity.handoff_text,
+            sound_profile=activity.sound_profile,
+        )
 
 
 # --------------------------------------------------------------------------

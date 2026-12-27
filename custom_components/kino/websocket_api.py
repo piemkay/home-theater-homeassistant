@@ -77,6 +77,7 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_refresh)
     websocket_api.async_register_command(hass, ws_state)
     websocket_api.async_register_command(hass, ws_activate)
+    websocket_api.async_register_command(hass, ws_sound_profile_set)
     websocket_api.async_register_command(hass, ws_dry_run)
     websocket_api.async_register_command(hass, ws_restore_device)
     websocket_api.async_register_command(hass, ws_dismiss_drift)
@@ -493,6 +494,7 @@ def _own_entities(hass: HomeAssistant, coordinator) -> dict[str, str]:
         "player": ("media_player", "player"),
         "volume": ("number", "volume"),
         "activity": ("select", "activity"),
+        "soundProfile": ("select", "sound_profile"),
         "status": ("sensor", "status"),
         "progress": ("sensor", "progress"),
     }
@@ -676,9 +678,24 @@ def _state_payload(hass: HomeAssistant, coordinator) -> dict[str, Any]:
         "volume": {
             "device": config.volume_device,
             "minDb": config.volume_min_db,
-            "maxDb": config.volume_max_db,
+            "maxDb": coordinator.effective_max_db,
+            "globalMaxDb": config.volume_max_db,
             "stepDb": config.volume_step_db,
         },
+        "soundProfiles": [
+            {
+                "key": key,
+                "name": profile.name,
+                "icon": profile.icon,
+                "preset": profile.preset,
+                "upmixer": profile.upmixer,
+                "volume": profile.volume,
+                "maxDb": profile.max_db,
+                "sticky": profile.sticky,
+            }
+            for key, profile in config.sound_profiles.items()
+        ],
+        "activeSoundProfile": snapshot.active_sound_profile,
         # The manual light row (FR-36a). Names and states are read from Home
         # Assistant by the card itself; the config only says which entities
         # it may offer, in which order, and where the row belongs.
@@ -728,6 +745,24 @@ async def ws_activate(hass, connection, msg) -> None:
         connection.send_error(msg["id"], "unknown_activity", str(err))
         return
     await coordinator.async_apply_light_scene(msg["activity"])
+    connection.send_result(msg["id"], {"ok": True})
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "kino/sound_profile/set", vol.Required("profile"): str}
+)
+@websocket_api.async_response
+async def ws_sound_profile_set(hass, connection, msg) -> None:
+    """Apply (or pre-arm when off) a configured sound profile."""
+    coordinator = _first_coordinator(hass)
+    if coordinator is None:
+        connection.send_error(msg["id"], "not_ready", "Kino ist nicht bereit.")
+        return
+    try:
+        await coordinator.async_select_sound_profile(msg["profile"])
+    except KeyError as err:
+        connection.send_error(msg["id"], "unknown_profile", str(err))
+        return
     connection.send_result(msg["id"], {"ok": True})
 
 

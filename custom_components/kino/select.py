@@ -30,6 +30,8 @@ async def async_setup_entry(
     runtime: KinoRuntimeData = entry.runtime_data
     coordinator = runtime.coordinator
     entities: list[SelectEntity] = [KinoActivitySelect(coordinator)]
+    if coordinator.config.sound_profiles:
+        entities.append(KinoSoundProfileSelect(coordinator))
 
     for key, driver in coordinator.engine.drivers.items():
         if isinstance(driver, ZidooDriver):
@@ -84,6 +86,58 @@ class KinoActivitySelect(KinoEntity, SelectEntity):
             "state": snapshot.state.value,
             "control_class": activity.control_class.value if activity else None,
             "media": activity.media if activity else None,
+        }
+
+
+class KinoSoundProfileSelect(KinoEntity, SelectEntity):
+    """`select.kino_klangprofil` — named sound profiles independent of activity."""
+
+    _attr_translation_key = "sound_profile"
+    _attr_icon = "mdi:tune-variant"
+
+    def __init__(self, coordinator: KinoCoordinator) -> None:
+        super().__init__(coordinator, "sound_profile")
+
+    @property
+    def options(self) -> list[str]:
+        return [p.name for p in self.coordinator.config.sound_profiles.values()]
+
+    @property
+    def current_option(self) -> str | None:
+        snapshot = self.snapshot
+        if snapshot is None or not snapshot.active_sound_profile:
+            return None
+        profile = self.coordinator.config.sound_profiles.get(
+            snapshot.active_sound_profile
+        )
+        return profile.name if profile else None
+
+    async def async_select_option(self, option: str) -> None:
+        key = self.coordinator.sound_profile_by_name(option)
+        if key is None:
+            raise HomeAssistantError(
+                f"Unbekanntes Klangprofil '{option}' "
+                f"(verfügbar: {', '.join(self.options)})"
+            )
+        await self.coordinator.async_select_sound_profile(key)
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        snapshot = self.snapshot
+        if snapshot is None or not snapshot.active_sound_profile:
+            return {"profile_key": None, "max_db": self.coordinator.effective_max_db}
+        profile = self.coordinator.config.sound_profiles.get(
+            snapshot.active_sound_profile
+        )
+        if profile is None:
+            return {"profile_key": None, "max_db": self.coordinator.effective_max_db}
+        return {
+            "profile_key": profile.key,
+            "preset": profile.preset,
+            "upmixer": profile.upmixer,
+            "volume": profile.volume,
+            "max_db": self.coordinator.effective_max_db,
+            "sticky": profile.sticky,
         }
 
 

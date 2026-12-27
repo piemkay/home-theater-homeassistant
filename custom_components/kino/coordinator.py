@@ -7,7 +7,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
@@ -15,9 +16,11 @@ from .const import (
     DOMAIN,
     EVENT_ACTIVITY_CHANGED,
     EVENT_DEVICE_DRIFT,
+    EVENT_SOUND_PROFILE_CHANGED,
     EVENT_TRANSITION_FINISHED,
     EVENT_TRANSITION_STARTED,
     STORAGE_KEY_DURATIONS,
+    STORAGE_KEY_SOUND_PROFILE,
     STORAGE_VERSION,
     UPDATE_INTERVAL_ACTIVE,
     UPDATE_INTERVAL_IDLE,
@@ -64,11 +67,16 @@ class KinoCoordinator(DataUpdateCoordinator[EngineSnapshot]):
         self.config = config
         self.media = media
         self._store: Store = Store(hass, STORAGE_VERSION, STORAGE_KEY_DURATIONS)
+        self._sound_profile_store: Store = Store(
+            hass, STORAGE_VERSION, STORAGE_KEY_SOUND_PROFILE
+        )
         self._bridge = HassBridge(hass)
         self.estimator = DurationEstimator()
         self.engine = self._build_engine(config)
         self._previous_activity: str | None = None
         self._previous_state: ActivityState | None = None
+        self._previous_sound_profile: str | None = None
+        self._unsub_volume_guard: Any = None
         #: The catalogue entry behind the file the media device has open, as
         #: resolved by the media player. Room-level, so the card's state
         #: payload can carry it without going through the entity.
@@ -106,6 +114,56 @@ class KinoCoordinator(DataUpdateCoordinator[EngineSnapshot]):
             _LOGGER.debug("%d gelernte Dauern wiederhergestellt", len(stored))
         await self.demo_store.async_load()
         self.demo.update_settings(self.demo_store.settings)
+        saved_profile = await self._sound_profile_store.async_load()
+        if isinstance(saved_profile, dict):
+            key = saved_profile.get("active")
+            if isinstance(key, str):
+                self.engine.restore_sound_profile(key)
+                self._previous_sound_profile = self.engine.active_sound_profile
+        self._attach_volume_guard()
+
+    def _attach_volume_guard(self) -> None:
+        """Clamp external volume bumps immediately when a profile caps max_db."""
+        self.async_detach_listeners()
+        vol_key = self.config.volume_device
+        if not vol_key or not self.config.sound_profiles:
+            return
+        spec = self.config.devices.get(vol_key)
+        if spec is None:
+            return
+        watched = [
+            spec.entities[role]
+            for role in ("volume", "volume_number")
+            if spec.entities.get(role)
+        ]
+        if not watched:
+            return
+
+        @callback
+        def _on_volume_state(_event: Event) -> None:
+            if self.demo_active:
+                return
+            profile_key = self.engine.active_sound_profile
+            profile = (
+                self.config.sound_profiles.get(profile_key) if profile_key else None
+            )
+            if profile is None or profile.max_db is None:
+                return
+            self.hass.async_create_task(self.engine.enforce_volume_cap())
+
+        self._unsub_volume_guard = async_track_state_change_event(
+            self.hass, watched, _on_volume_state
+        )
+
+    def async_detach_listeners(self) -> None:
+        if self._unsub_volume_guard is not None:
+            self._unsub_volume_guard()
+            self._unsub_volume_guard = None
+
+    async def async_persist_sound_profile(self) -> None:
+        await self._sound_profile_store.async_save(
+            {"active": self.engine.active_sound_profile}
+        )
 
     @property
     def demo_active(self) -> bool:
@@ -187,6 +245,18 @@ class KinoCoordinator(DataUpdateCoordinator[EngineSnapshot]):
             )
             self._previous_activity = snapshot.activity
 
+        if self._previous_sound_profile != snapshot.active_sound_profile:
+            self.hass.bus.async_fire(
+                EVENT_SOUND_PROFILE_CHANGED,
+                {
+                    "from_profile": self._previous_sound_profile,
+                    "to_profile": snapshot.active_sound_profile,
+                    "max_db": self.effective_max_db,
+                },
+            )
+            self._previous_sound_profile = snapshot.active_sound_profile
+            self.hass.async_create_task(self.async_persist_sound_profile())
+
         current_drift = {f.device for f in snapshot.drift}
         for finding in snapshot.drift:
             if finding.device in self._announced_drift:
@@ -218,6 +288,23 @@ class KinoCoordinator(DataUpdateCoordinator[EngineSnapshot]):
         await self.hass.services.async_call(
             "scene", "turn_on", {"entity_id": scene}, blocking=False
         )
+
+    @property
+    def effective_max_db(self) -> float:
+        return self.engine.effective_max_db
+
+    async def async_select_sound_profile(self, profile_key: str) -> None:
+        await self.engine.select_sound_profile(profile_key)
+
+    @property
+    def sound_profile_options(self) -> list[str]:
+        return [p.name for p in self.config.sound_profiles.values()]
+
+    def sound_profile_by_name(self, name: str) -> str | None:
+        for key, profile in self.config.sound_profiles.items():
+            if profile.name == name:
+                return key
+        return None
 
     @property
     def activity_options(self) -> list[str]:

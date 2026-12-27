@@ -184,7 +184,21 @@ class TrinnovDriver(EntityBackedDriver):
         await self.call("remote", "turn_off", role="power")
 
     async def apply(self, settings: Mapping[str, Any]) -> None:
-        for key in _SETTING_ORDER:
+        # Lower volume *before* switching source or preset so stepping into a
+        # quieter sound profile (e.g. Baby Safe) never causes a brief loud
+        # burst before the attenuation lands.
+        volume_first = False
+        if "volume" in settings:
+            target_vol = float(settings["volume"])
+            current_vol = self.volume_db()
+            volume_first = current_vol is None or target_vol < current_vol
+
+        order = (
+            ("volume", "source", "preset", "upmixer")
+            if volume_first
+            else _SETTING_ORDER
+        )
+        for key in order:
             if key not in settings:
                 continue
             value = settings[key]

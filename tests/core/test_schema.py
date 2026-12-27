@@ -409,3 +409,74 @@ def test_shipped_default_document_is_valid():
         "scene.bright_ambience",
     ]
     assert config.lights.controls[0].name == "Dunkel"
+
+
+class TestSoundProfilesSchema:
+    def test_valid_sound_profiles_and_activity_default(self, config_doc):
+        config_doc["sound_profiles"] = {
+            "kino_front": {
+                "name": "Kino Front",
+                "icon": "mdi:sofa-single",
+                "preset": "Front Bass Boost",
+                "upmixer": "auto",
+                "volume": -30,
+            },
+            "baby": {
+                "name": "Baby Safe",
+                "icon": "mdi:baby-carriage",
+                "preset": "Front Baby Safe",
+                "upmixer": "native",
+                "volume": -50,
+                "max_db": -38,
+                "sticky": True,
+            },
+        }
+        config_doc["activities"]["film"]["sound_profile"] = "kino_front"
+
+        config = validate(config_doc)
+
+        assert list(config.sound_profiles) == ["kino_front", "baby"]
+        assert config.sound_profiles["baby"].sticky is True
+        assert config.effective_max_db("baby") == -38.0
+        assert config.effective_max_db("kino_front") == config.volume_max_db
+        assert config.activities["film"].sound_profile == "kino_front"
+
+    def test_rejects_empty_profile(self, config_doc):
+        config_doc["sound_profiles"] = {"empty": {"name": "Leer"}}
+        with pytest.raises(ConfigErrors) as exc:
+            validate(config_doc)
+        assert any(e.path == "sound_profiles.empty" for e in exc.value.errors)
+
+    def test_rejects_volume_above_profile_max_db(self, config_doc):
+        config_doc["sound_profiles"] = {
+            "baby": {"name": "Baby", "volume": -30, "max_db": -38}
+        }
+        with pytest.raises(ConfigErrors) as exc:
+            validate(config_doc)
+        assert any(e.path == "sound_profiles.baby.volume" for e in exc.value.errors)
+
+    def test_rejects_unknown_activity_sound_profile(self, config_doc):
+        config_doc["activities"]["film"]["sound_profile"] = "does_not_exist"
+        with pytest.raises(ConfigErrors) as exc:
+            validate(config_doc)
+        assert any(e.path == "activities.film.sound_profile" for e in exc.value.errors)
+
+    def test_apply_sound_profile_overrides_volume_and_preset(self, config_doc):
+        config_doc["sound_profiles"] = {
+            "baby": {
+                "name": "Baby Safe",
+                "preset": "Front Baby Safe",
+                "upmixer": "native",
+                "volume": -50,
+                "max_db": -38,
+                "sticky": True,
+            }
+        }
+        config = validate(config_doc)
+        effective = config.apply_sound_profile(config.activities["film"], "baby")
+        assert effective.devices["trinnov"].settings == {
+            "source": "zidoo",
+            "preset": "Front Baby Safe",
+            "upmixer": "native",
+            "volume": -50.0,
+        }
